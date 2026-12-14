@@ -22,7 +22,8 @@ flowchart LR
   F -->|可选| G["screen/ · 保留与淘汰"]
   G --> H["design/ · 对照与计划"]
   F --> H
-  H --> I["run/ · index.html 与 tree.json"]
+  H --> I["run/ · 状态与 tree.json"]
+  I --> K["目标工作区 index.html · 统一汇报"]
   I --> J["baseline/ + baseline.json"]
 ```
 
@@ -93,12 +94,15 @@ python3 aa.py history "$R/run/tree.json"
 
 | 场景 | 处理 |
 |---|---|
-| HTML 汇报 | `run --execute` 与 `snapshot` 输出本轮 `index.html`。点「本轮汇报」查看指标、结论和基线决定，点「评测对比」看完整统计 |
+| 基线测量 | `measure --execute` 更新目标看板。已有测量记录用 `python3 aa.py measure-report "$W/request.json" --out "$W/pilot"` 更新，可加 `--from-json` 指定测量文件 |
+| HTML 汇报 | 每个目标统一打开 `$W/index.html`。`run --execute` 与 `snapshot` 更新实验树，在同一页面切换「基线测量」和「任务明细」 |
 | 刷新报告 | `python3 aa.py snapshot "$D" --out "$R/run"`。`--note` 将研究结论写进实验树。`--next-check` 记录已核验的唤醒时间 |
 | 等待 GPU | 退出码 `3` 表示队列已保存、调度器已退出。资源可用时在原目录重跑原 `--execute` 命令，只接续排队任务 |
 | 外部任务 | `snapshot --from-json` 导入独立目录。将原计划 `review` 输出中 `snapshot_identity` 的 `project`、`round`、`plan_digest` 写入快照顶层。冲突拒绝，缺字段仅作未核验展示 |
 | 下一轮 | 更新轮次、研究副本与改善需求。两次 `research` 均加 `--from-round "$W/rounds/r01/run"` 指向上一轮，输出改用新目录。核验通过后沿用入选方案的可比数据 |
 | 引用或重复实验 | `research.evidence_from` 引用历史 `round` 和 `variant`。重复实验须填写 `research.repeat_reason` |
+
+已有测量记录按种子重算统计，核验状态仍由原流程决定。基线目录若有 `details.html`，统一看板会提供补充材料入口。仓库外的独立运行仍在输出目录生成 HTML。
 
 **基线切换**需要至少两个正式种子和独立复评种子。两个阶段都要求 `metric` 在多数种子上改善，平均收益大于 1e−9 且达到 `min_gain` 和配对差的一个标准误，其他指标满足容差和绝对界限。该门槛不代表统计显著性。未预留复评种子时保留基线，复评运行或核验失败时整轮未完成。
 

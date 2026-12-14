@@ -49,6 +49,42 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(self.call("design", FIXTURE, "--factors", factors, "--out", self.root), 2)
         self.assertFalse(self.root.exists())
 
+    def test_managed_goal_reuses_one_report_across_measurements_and_rounds(self):
+        with patch.object(workspace, "GOALS", self.root.parent.resolve() / "workspaces"):
+            goal = workspace.new_goal(self.plan["project"], "对比拟合精度")
+            pilot = goal / "pilot"
+            first, second, third = (goal / "rounds" / f"round{i:02d}" for i in (1, 2, 3))
+            record = {
+                "project": self.plan["project"], "baseline": self.plan["baseline"],
+                "train_seeds": self.plan["train_seeds"], "training": self.plan["training"],
+                "metrics": {"rmse": {"by_seed": {str(seed): 1 for seed in self.plan["train_seeds"]}}},
+            }
+            workspace.write_text(pilot / "details.html", "local evidence")
+            html = publish.measurement_report(self.plan, record, pilot, note="基线记录")
+            self.assertEqual(html, goal / "index.html")
+            self.assertIn('"supplement": "pilot/details.html"', html.read_text())
+            raw = {"jobs": self.jobs, "generated_at": STAMP}
+            publish.publish(self.plan, raw, first)
+            first_tree = workspace.read_json(first / "tree.json")
+            later = {**self.plan, "round": "round02"}
+            publish.publish(later, raw, second, tree=first_tree)
+            newer_snapshot = {**raw, "generated_at": "2025-01-02T12:00:00+08:00"}
+            publish.publish(self.plan, newer_snapshot, first)
+            self.assertEqual(workspace.read_json(goal / ".dashboard.json")["experiment"]["plan"]["round"],
+                             later["round"])
+            # An external round without an imported tree still has a higher round number.
+            publish.publish({**self.plan, "round": "round03"}, raw, third)
+            report_inode = html.stat().st_ino
+            publish.publish(later, newer_snapshot, second, tree=first_tree)
+            self.assertEqual(html.stat().st_ino, report_inode)
+            publish.measurement_report(self.plan, record, pilot, note="更新基线记录")
+            state = workspace.read_json(goal / ".dashboard.json")
+            self.assertEqual(state["experiment"]["plan"]["round"], "round03")
+            self.assertIn("更新基线记录", html.read_text())
+            self.assertEqual(list(goal.rglob("index.html")), [html])
+            with self.assertRaisesRegex(ValueError, "evaluation"):
+                publish.measurement_report({**self.plan, "evaluation": None}, record, pilot)
+
     def test_eta(self):
         js=self.jobs[:3]
         for ix,j in enumerate(js[:2]):

@@ -33,6 +33,13 @@ def arguments(argv):
         task.add_argument("plan", type=Path, help="request.json" if cmd == "measure" else "research.json")
         task.add_argument("--out", type=Path, required=True)
         task.add_argument("--execute", action="store_true", help="实际执行已授权的计划")
+        if cmd == "measure":
+            task.add_argument("--note", help="写入基线 HTML 报告的测量结论")
+    measurement = modes.add_parser("measure-report", help="用已有测量记录生成基线 HTML，不运行实验")
+    measurement.add_argument("plan", type=Path, help="request.json")
+    measurement.add_argument("--out", type=Path, required=True)
+    measurement.add_argument("--from-json", type=Path, help="默认读取输出目录的 measurement.json")
+    measurement.add_argument("--note", help="写入基线 HTML 报告的测量结论")
     research_cmd = modes.add_parser("research", help="拆分并审查研究改动")
     research_cmd.add_argument("plan", type=Path, help="request.json")
     research_cmd.add_argument("--from-round", type=Path, help="继承已核验的基线和实验树")
@@ -77,14 +84,26 @@ def main(argv=None):
         if args.action == "paper2code":
             print(research.paper_skill())
             return 0
+        if args.action == "measure-report" and args.from_json is None:
+            args.from_json = args.out / "measurement.json"
         workspace.check_paths(args.plan, getattr(args, "out", None),
                               *(getattr(args, key, None) for key in
                                 ("from_round", "screen", "previous_tree", "from_json")))
         if args.action == "candidates":
             return _print_json(experiment.candidates(args.plan, args.out, args.screen))
-        if args.action in ("measure", "screen"):
-            action = research.measure if args.action == "measure" else experiment.screen
-            return _print_json(action(args.plan, args.out.resolve(), args.execute))
+        if args.action == "measure":
+            root = args.out.resolve()
+            result = research.measure(args.plan, root, args.execute)
+            if args.execute:
+                report = publish.measurement_report(read(args.plan), result, root, verified=True, note=args.note)
+                print(report, file=sys.stderr)
+            return _print_json(result)
+        if args.action == "measure-report":
+            root = args.out.resolve()
+            print(publish.measurement_report(read(args.plan), read(args.from_json), root, note=args.note))
+            return 0
+        if args.action == "screen":
+            return _print_json(experiment.screen(args.plan, args.out.resolve(), args.execute))
         if args.action == "research":
             return _print_json(research.prepare(args.plan, args.out, args.from_round))
         if args.action == "history":
@@ -153,7 +172,8 @@ def main(argv=None):
                                 executed=args.action == "run")
         n = len(state["jobs"])
         print(f"训练 {state['trained']}/{n} · 评测 {state['evaluated']}/{n} · 复用 {state['reused']}")
-        print(root / "index.html")
+        html = publish.report_path(root)
+        print(html)
         if "decision" in state:
             print(state["decision"]["reason"])
         if state.get("eta"):
@@ -167,7 +187,7 @@ def main(argv=None):
         if any(j["stage"] in ("failed","unknown","blocked") for j in state["jobs"]):
             return 1
         if not state["complete"] and state["evaluated"] == n:
-            print("最终统计或配对尚未通过，见 index.html", file=sys.stderr)
+            print(f"最终统计或配对尚未通过，见 {html}", file=sys.stderr)
             return 1
         return 0
     except scheduler.ResourcesPending as exc:

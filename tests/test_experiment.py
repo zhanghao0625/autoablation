@@ -1,6 +1,7 @@
 """End-to-end module selection using small, local, deterministic jobs."""
 import contextlib
 import io
+import json
 import shutil
 import sys
 import tempfile
@@ -96,8 +97,16 @@ class Experiments(unittest.TestCase):
         result = research.measure(self.file, pilot, False)
         self.assertEqual(result["jobs"], ["base-s3", "base-s4"])
         self.assertFalse(pilot.exists())
-        baseline = research.measure(self.file, pilot, True)
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["measure", str(self.file), "--out", str(pilot), "--execute"]), 0)
+        baseline = workspace.read_json(pilot / "measurement.json")
+        self.assertEqual(json.loads(output.getvalue()), baseline)
         self.assertEqual(baseline["metrics"]["score"]["mean"], 2)
+        self.assertIn('"verified": true', (pilot / "index.html").read_text())
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["measure-report", str(self.file), "--out", str(pilot)]), 0)
+        self.assertIn('"verified": false', (pilot / "index.html").read_text())
+        self.assertEqual(baseline, workspace.read_json(pilot / "measurement.json"))
         self.assertFalse((pilot / "baseline.json").exists())
         self.request["research"]["measurement"] = "pilot/measurement.json"
         path = self.handoff()

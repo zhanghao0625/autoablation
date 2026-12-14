@@ -1,6 +1,5 @@
 'use strict';
-const $ = q => document.querySelector(q), $$ = q => [...document.querySelectorAll(q)];
-const {plan:p,state:s,summary:stats,journal,report,tree,experimentTypes}=JSON.parse($('#data').textContent);
+const {plan:p,state:s,summary:stats,journal,report,tree,experimentTypes,measurement}=dashboardData;
 const jobs=s.jobs, n=jobs.length, allArms=Object.keys(p.variants);
 const byArm=new Map();
 for(const job of jobs){
@@ -8,14 +7,10 @@ for(const job of jobs){
  byArm.get(job.variant).push(job);
 }
 const names=[...byArm.keys()], forArm=v=>byArm.get(v)||[];
-const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;");
-const ic=name=>`<svg class="icon" aria-hidden="true"><use href="#i${name}"/></svg>`;
 const colors=['#3559f3','#10a487','#f29337','#8e65dc','#d76495','#448fab'];
 const color=v=>colors[names.indexOf(v)%colors.length]||'#728199';
 const avg=a=>a.reduce((x,y)=>x+y,0)/a.length;
 const short=x=>x>=1000?+(x/1000).toFixed(1)+'k':+x.toFixed(2);
-const num=x=>Number.isFinite(x)?x.toLocaleString('en-US'):'—';
-const fmt=v=>Number.isFinite(v)?String(+v.toPrecision(5)):'—';
 const ev=p.evaluation;
 const unit=(k,display=ev)=>Object.hasOwn(display.units||{},k)?display.units[k]:'';
 const metricTitle=(k,delta=false,display=ev)=>{
@@ -42,9 +37,7 @@ const running=jobs.filter(active),hasIssues=jobs.some(issue);
 const label={queued:'排队中',training:'训练中',validating:'短训中',initializing:'初始化',evaluating:'评测中',failed:'失败',completed:'已完成',unknown:'待核实',blocked:'已阻塞'};
 const tag=(k,msg)=>`<span class="tag ${Object.hasOwn(label,k)?k:'unknown'}">${esc(msg||label[k]||k)}</span>`;
 const jobTag=j=>tag(j.stage,j.waiting_for_resources?'等待资源':null);
-const section=(title,extra='')=>`<div class="panelTitle"><h2>${title}</h2>${extra}</div>`;
 const card=(title,icon,value,subtitle,c)=>`<article class="metric" style="--tint:${c}"><div class="metricLabel">${ic(icon)}${title}</div><div class="value">${value}</div><small>${subtitle}</small></article>`;
-const table=(cols,body)=>`<div class="scroll"><table><thead><tr>${cols.map(k=>`<th>${k}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
 const facts=items=>`<div class="facts">${items.map(([k,v])=>`<div><small>${esc(k)}</small><b>${esc(v)}</b></div>`).join('')}</div>`;
 const noData=t=>`<div class="empty">${esc(t)}</div>`;
 const tasklabel=(v,name)=>`<span class="tasklabel"><i class="dot" style="--c:${color(v)}"></i>${esc(name||v)}</span>`;
@@ -53,6 +46,8 @@ const complete=s.complete&&stats.complete&&!s.validation_error&&!waiting;
 const stage=waiting?'queued':s.validation_error||hasIssues||(s.evaluated===n&&!complete)?'unknown':
   complete?'completed':running.length?'training':jobs.some(j=>j.stage==='queued')?'queued':'evaluating';
 const tabs=[['LayoutDashboard','实验总览',overview],['ListChecks','任务明细',tasks],['ChartNoAxesCombined','评测对比',results]];
+const measurementPage=tabs.length;
+if(measurement)tabs.push(['FileText','基线测量',()=>measurementView(measurement)]);
 const title=p.title||`${p.project} · ${p.round}`;
 document.title=`${title} — AutoAblation`;
 $('nav').innerHTML=tabs.map(([icon,text],i)=>`<button data-page="${i}">${ic(icon)}${text}</button>`).join('');
@@ -250,12 +245,16 @@ function download(idx){
  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
  $('.download').open=false;
 }
-function page(idx){
+function page(idx, preserveHash=false){
  treeSize?.disconnect();
+ if(measurement&&!preserveHash){
+   const href=location.href.split('#')[0];
+   history.replaceState(null,'',idx===measurementPage?href+'#measurements':href);
+ }
  $$('nav button').forEach((btn,i)=>{btn.classList.toggle('active',idx===i);btn.setAttribute('aria-current',idx===i?'page':'false')});
  const message=[s.identity_warning,s.validation_error,waiting&&'资源可用后，请使用原计划和原输出目录接续实验。'].filter(Boolean).join(' ');
  const notice=message?`<div class="notice">${esc(message)}</div>`:'';
- $('#view').innerHTML=notice+tabs[idx][2]();
+ $('#view').innerHTML=(idx===measurementPage?'':notice)+tabs[idx][2]();
  if(idx===0){plot();tick()}
  if(idx===1)watchTree();
  if(idx===2)ranks();
@@ -295,5 +294,13 @@ document.addEventListener('change',e=>{
 });
 document.addEventListener('input',e=>{if(e.target.id==='search')filterJobs()});
 window.addEventListener('resize',plot);
-page(0);
+function openLinkedPage(){
+ const id=location.hash.slice(1);
+ if(measurement&&['measurements','watch'].includes(id)){
+   page(measurementPage,true);
+   document.getElementById(id)?.scrollIntoView();
+ }else page(0,true);
+}
+window.addEventListener('hashchange',openLinkedPage);
+openLinkedPage();
 if(!complete&&s.next_check)setInterval(tick,1000);

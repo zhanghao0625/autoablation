@@ -49,11 +49,11 @@ def plan_digest(plan):
 
 
 @contextlib.contextmanager
-def exclusive_run(root):
+def exclusive_run(root, *, blocking=False):
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".scheduler.lock").open("a") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError("Another scheduler owns this run") from exc
         yield

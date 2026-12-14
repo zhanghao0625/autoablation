@@ -2,22 +2,128 @@
 import csv
 import io
 import json
+import re
 from pathlib import Path
+from urllib.parse import quote
 
 from . import analysis, confirmation, evaluator, experiment, lineage, monitor, scheduler, workspace
 from .design import EXPERIMENT_TYPES, experiment_types
 
 UI = workspace.CHECKOUT / "dashboard"
+NUMBERED_ROUND = re.compile(r"(?:r|round)([0-9]+)", re.IGNORECASE)
 
 
 def render(payload):
+    return _render_page({**payload, "experimentTypes": EXPERIMENT_TYPES},
+                        ("measurement.js", "app.js"), "tree.js")
+
+
+def _render_page(payload, scripts, tree=None):
     # The input is data, never JavaScript or HTML, including job failure messages.
-    payload = {**payload, "experimentTypes": EXPERIMENT_TYPES}
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
     ui = (UI / "index.html").read_text(encoding="utf-8")
-    for tag, name in (("CSS", "style.css"), ("JS", "app.js"), ("ICONS", "icons.svg")):
+    for tag, name in (("CSS", "style.css"), ("UI", "ui.js"), ("ICONS", "icons.svg")):
         ui = ui.replace("<!--"+tag+"-->", (UI / name).read_text(encoding="utf-8"))
-    return ui.replace("<!--TREE-->", (UI/"tree.js").read_text(encoding="utf-8")).replace("<!--DATA-->", data)
+    script = "\n".join((UI / name).read_text(encoding="utf-8") for name in scripts)
+    return (ui.replace("<!--TREE-->", (UI / tree).read_text(encoding="utf-8") if tree else "")
+            .replace("<!--JS-->", script).replace("<!--DATA-->", data))
+
+
+def report_path(directory):
+    return (workspace.goal_dir(directory) or Path(directory).resolve()) / "index.html"
+
+
+def _newer_round(current, incoming):
+    if current is None:
+        return True
+    old, new = current["plan"]["round"], incoming["plan"]["round"]
+    if any(r["round"] == new for r in current["tree"]["rounds"][:-1]):
+        return False
+    if any(r["round"] == old for r in incoming["tree"]["rounds"][:-1]):
+        return True
+    before, after = NUMBERED_ROUND.fullmatch(old), NUMBERED_ROUND.fullmatch(new)
+    if before and after and int(before[1]) != int(after[1]):
+        return int(before[1]) < int(after[1])
+    return (monitor.timepoint(incoming["state"]["generated_at"])
+            >= monitor.timepoint(current["state"]["generated_at"]))
+
+
+def _write_report(directory, *, measurement=None, experiment=None):
+    goal = workspace.goal_dir(directory)
+    output = report_path(directory)
+    if goal is None:
+        html = render(experiment) if experiment else _render_page(measurement, ("measurement.js",))
+        workspace.write_text(output, html)
+        return output
+
+    project = experiment["plan"]["project"] if experiment else measurement["project"]
+    index = goal / ".dashboard.json"
+    with workspace.exclusive_run(goal, blocking=True):
+        status = workspace.read_json(index) if index.exists() else {"project": project}
+        if status["project"] != project:
+            raise ValueError("统一看板与工作区已有项目不一致")
+        if measurement is not None:
+            status["measurement"] = measurement
+        if experiment is not None:
+            if _newer_round(status.get("experiment"), experiment):
+                status["experiment"] = experiment
+            elif measurement is None and output.is_file():
+                return output
+        if "experiment" in status:
+            html = render({**status["experiment"], "measurement": status.get("measurement")})
+        else:
+            html = _render_page(status["measurement"], ("measurement.js",))
+        workspace.write_json(index, status)
+        workspace.write_text(output, html)
+    return output
+
+
+def measurement_report(request, record, directory, *, verified=False, note=None):
+    """Render baseline observations. An imported report never changes research evidence."""
+    directory = Path(directory).resolve()
+    if (directory / "analysis.json").exists():
+        raise ValueError("请选择基线测量目录，避免覆盖正式实验报告")
+    if not isinstance(request, dict) or not isinstance(record, dict) or any(
+            not isinstance(request.get(field), str) or not request[field]
+            or request[field] != record.get(field) for field in ("project", "baseline")):
+        raise ValueError("测量记录与研究输入的项目或基线不一致")
+    seeds = record.get("train_seeds")
+    if (not isinstance(seeds, list) or not seeds or
+            any(type(seed) is not int or seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds)):
+        raise ValueError("基线测量需要有效且不重复的训练种子")
+    values = record.get("metrics")
+    if not isinstance(values, dict) or not values:
+        raise ValueError("基线测量缺少数值指标")
+    metrics = {}
+    expected_seeds = {str(seed) for seed in seeds}
+    for metric, stats in values.items():
+        by_seed = stats.get("by_seed") if isinstance(stats, dict) else None
+        if (not isinstance(by_seed, dict) or by_seed.keys() != expected_seeds
+                or any(not analysis.valid_metric(metric, value) for value in by_seed.values())):
+            raise ValueError(f"基线测量指标 {metric} 的数值或种子不一致")
+        metrics[metric] = analysis.summarize_seeds(by_seed)
+    ev = request.get("evaluation", {})
+    if not isinstance(ev, dict):
+        raise ValueError("基线报告的 evaluation 应为对象")
+    groups = {k: ev.get(k, []) for k in ("primary", "checks", "descriptive")}
+    if any(not isinstance(keys, list) or any(not isinstance(key, str) for key in keys)
+           for keys in groups.values()):
+        raise ValueError("报告的指标分组应为指标名列表")
+    display = {k: ev.get(k, {}) for k in ("labels", "units")}
+    if any(not isinstance(mapping, dict) or any(not isinstance(v, str) for v in mapping.values())
+           for mapping in display.values()):
+        raise ValueError("指标名称和单位应为文本映射")
+    training = record.get("training", {})
+    details = directory / "details.html"
+    link = (quote(details.relative_to(report_path(directory).parent).as_posix())
+            if details.is_file() and not details.is_symlink() else None)
+    report = {
+        "project": request["project"], "objective": request.get("objective", ""), "baseline": request["baseline"],
+        "seeds": seeds, "iterations": training.get("iterations") if isinstance(training, dict) else None,
+        "metrics": metrics, "groups": groups, **display,
+        "verified": verified, "note": note, "supplement": link,
+    }
+    return _write_report(directory, measurement=report)
 
 
 def metric_csv(plan, state):
@@ -111,7 +217,7 @@ def publish(plan, raw, directory, next_check=None, *, tree=None, note=None, exec
             report += f"\n独立种子 {check['seeds']} · {check['candidate']} · {check['evidence']}\n"
             for key, diff in check["deltas"].items():
                 report += f"- {key} 配对差 {diff:+.5g}\n"
-    html = render({"plan":public_plan,"tree":tree,"state":state,"summary":summary,"journal":text,"report":report})
+    payload = {"plan":public_plan,"tree":tree,"state":state,"summary":summary,"journal":text,"report":report}
     if not (directory/"plan.json").exists():
         workspace.write_json(directory/"plan.json",plan)
     if entry:
@@ -122,5 +228,5 @@ def publish(plan, raw, directory, next_check=None, *, tree=None, note=None, exec
     workspace.write_json(directory/"tree.json",tree)
     workspace.write_text(directory/"metrics.csv",metric_csv(plan,state))
     workspace.write_text(directory/"report.md",report)
-    workspace.write_text(directory/"index.html",html)
+    _write_report(directory, experiment=payload)
     return state

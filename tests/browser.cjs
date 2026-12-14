@@ -239,12 +239,39 @@ async function verify(browser,dir,complete){
  await page.close();
  assert.deepEqual(errors,[]);
 }
+
+async function verifyMeasurementTab(browser,dir){
+ const payload=fixture(false);
+ payload.measurement={
+   objective:'Pilot objective',baseline:'control',seeds:[0,1],
+   groups:{primary:['quality'],checks:['cost'],descriptive:[]},
+   labels:{quality:'Score <A>'},units:{quality:'%'},
+   metrics:{quality:{by_seed:{0:49,1:51},mean:50,sd:Math.SQRT2}},
+   supplement:'pilot/details.html',verified:true
+ };
+ const page=await browser.newPage({viewport:{width:390,height:850}});
+ page.setDefaultTimeout(3500);
+ try{
+   const url=render(dir,payload);
+   await page.goto(url+'#measurements');
+   assert.equal(await page.locator('nav .active').innerText(),'基线测量');
+   assert.match(await page.locator('#measurements tbody').innerText(),/Score <A>/);
+   assert.equal(await page.locator('#watch a').getAttribute('href'),'pilot/details.html');
+   await page.getByRole('button',{name:'任务明细',exact:true}).click();
+   assert.equal(page.url(),url);
+   assert(await page.locator('#experimentTree').isVisible());
+   await page.getByRole('button',{name:'基线测量',exact:true}).click();
+   assert.equal(page.url(),url+'#measurements');
+   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+ }finally{await page.close()}
+}
 (async()=>{
  const browser=await chromium.launch({headless:true});
  const dir=fs.mkdtempSync(path.join(tmpdir(),'aa-ui-'));
  try{
    for(const complete of [false,true])await verify(browser,dir,complete);
-   console.log('Dashboard verified · running and complete at 5 widths · validation error and resource waits');
+   await verifyMeasurementTab(browser,dir);
+   console.log('Dashboard verified · running and complete at 5 widths · validation, resource waits and baseline tab');
  }finally{
    await browser.close();
    fs.rmSync(dir,{recursive:true,force:true});

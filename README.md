@@ -4,7 +4,7 @@
 
 **给 Codex 的提示词**
 
-> 按 [program.md](program.md) 研究「目标」。新目标建独立工作区。先测基线，与我确认指标与预算后再自动迭代。
+> 按 [program.md](program.md) 研究「目标」。新目标建独立工作区。先测基线，与我确认指标与预算后再自动迭代。每轮用 HTML 汇报。
 
 ## 工作流程
 
@@ -93,7 +93,8 @@ python3 aa.py history "$R/run/tree.json"
 
 | 场景 | 处理 |
 |---|---|
-| 刷新看板 | `python3 aa.py snapshot "$D" --out "$R/run"`，打开 `$R/run/index.html`。`--next-check` 仅记录已核验的唤醒时间 |
+| HTML 汇报 | `run --execute` 与 `snapshot` 输出本轮 `index.html`。点「本轮汇报」查看指标、结论和基线决定，点「评测对比」看完整统计 |
+| 刷新报告 | `python3 aa.py snapshot "$D" --out "$R/run"`。`--note` 将研究结论写进实验树。`--next-check` 记录已核验的唤醒时间 |
 | 等待 GPU | 退出码 `3` 表示队列已保存、调度器已退出。资源可用时在原目录重跑原 `--execute` 命令，只接续排队任务 |
 | 外部任务 | `snapshot --from-json` 导入独立目录。将原计划 `review` 输出中 `snapshot_identity` 的 `project`、`round`、`plan_digest` 写入快照顶层。冲突拒绝，缺字段仅作未核验展示 |
 | 下一轮 | 更新轮次、研究副本与改善需求。两次 `research` 均加 `--from-round "$W/rounds/r01/run"` 指向上一轮，输出改用新目录。核验通过后沿用入选方案的可比数据 |

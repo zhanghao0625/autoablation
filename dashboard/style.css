@@ -291,6 +291,14 @@ dialog p{margin-top:12px}
 .round-conclusion>b{color:#087268}
 .round-conclusion strong{display:flex;flex-wrap:wrap;gap:2px 14px;font-weight:600;line-height:1.65}
 .round-conclusion .finding+strong{margin-top:4px;font-weight:400;color:#406b67}
+#round-report{scroll-margin-block:20px}
+.report-metrics{margin-top:10px;padding:10px 12px;background:var(--paper);border:1px solid #c6e7e1;border-radius:8px}
+.report-table-head{display:flex;align-items:center;justify-content:space-between;gap:4px 12px;flex-wrap:wrap;margin-bottom:6px}
+.report-table-head span{color:#406b67;font-size:12px}
+.report-metrics th,.report-metrics td{padding:8px 10px;font-variant-numeric:tabular-nums}
+.report-metrics tbody th{background:transparent;color:#225751}
+.report-metrics th small{display:block;color:#5f6e7d;font-size:11px}
+.report-metrics td:nth-child(2),.report-metrics thead th:nth-child(2){background:#f0f5fc}
 .progress-note{white-space:pre-line}
 .progress-note time{display:inline-block;margin-right:8px;font-size:12px;color:#406b67}
 .round-conclusion strong+.progress-note,.progress-history{margin-top:4px}

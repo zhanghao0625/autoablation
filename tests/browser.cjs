@@ -49,7 +49,8 @@ function fixture(complete){
  ]};
  return {plan,tree,state:{jobs,complete,verified:complete,trained:complete?jobs.length:0,
    evaluated:complete?jobs.length:0,generated_at:'2026-01-02T03:04:05Z',decision},
-   summary:{complete,metrics,groups:complete?groups:{},contrasts:complete?[{metrics:groups.low,label:'low − control'}]:[]},
+   summary:{complete,metrics,groups:complete?groups:{},contrasts:complete?[{metrics:groups.low,label:'low − control'}]:[],
+     errors:complete?[]:['缺少 low-s0']},
    journal:'## 2026-01-02T03:04:05Z\nPrevious note\n## 2026-01-02T04:04:05Z\nLatest note',report:'Test report'};
 }
 
@@ -84,6 +85,18 @@ async function verify(browser,dir,complete){
    await el('#goalArm').selectOption('high');
    assert.equal(await el('.newValue b').first().innerText(),'52');
  }else assert.equal(await el('#goalArm').count(),0);
+ await el('[data-round-report]').click();
+ const roundReport=el('#round-report');
+ assert(await roundReport.isVisible());
+ assert.equal(await roundReport.evaluate(node=>node.closest('.tree-round').dataset.round),'round03');
+ if(complete){
+   assert.match(await roundReport.locator('.report-metrics').innerText(),/control · 基线/);
+   assert.deepEqual(await roundReport.locator('.report-metrics tbody th small').allTextContents(),['主指标','约束指标']);
+   assert.equal(await roundReport.locator('.report-metrics tbody tr').first().locator('td').last().innerText(),'52 ± 2');
+   await roundReport.locator('button[data-page="2"]').click();
+   assert(await el('#ranks').isVisible());
+ }else assert.equal(await roundReport.locator('.report-metrics, .report-errors').count(),0);
+ await tab(0);
  assert.deepEqual(await el('#metric option').allTextContents(),['loss','aux']);
  assert.deepEqual(await page.evaluate(()=>curveFor('control','loss').slice(0,2)),[[15,1],[30,2]]);
  await el('#chart').hover({position:{x:300,y:100}});
@@ -183,6 +196,7 @@ async function verify(browser,dir,complete){
  if(complete){
    // Validation errors take precedence over stale completion flags and decisions.
    payload.state.validation_error='复评失败 <exit 9>';
+   payload.summary.errors=['缺少配对试次 <17>'];
    payload.tree.rounds.at(-1).progress_summary='训练完成 6/6　评测齐全 6/6　结果已核验';
    await page.goto(render(dir,payload));
    assert.equal(await el('#heading .tag').innerText(),'待核实');
@@ -195,6 +209,8 @@ async function verify(browser,dir,complete){
      if(idx===1){
        assert.match(await current.locator('.round-conclusion').innerText(),/核验异常/);
        assert.doesNotMatch(await current.innerText(),/结果已核验|基线 control → low/);
+       assert.equal(await current.locator('.report-metrics').count(),0);
+       assert.equal(await current.locator('.report-errors li').innerText(),'缺少配对试次 <17>');
      }
      if(idx===0)assert.equal(await el('#goalArm').count(),0);
      if(idx===2){

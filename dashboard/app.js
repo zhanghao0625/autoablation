@@ -100,7 +100,7 @@ function goalCard(){
  const selector=candidates.length&&complete?`<select id="goalArm" aria-label="选择对比方案">${candidates.map(v=>`<option value="${esc(v)}" ${chosen===v?'selected':''}>对比 ${esc(v)}</option>`).join('')}</select>`:'';
  return `<section class="panel goals" aria-labelledby="goalTitle">
   <div class="goalHead"><h2 id="goalTitle">${ic('Target')}研究目标</h2><p>${esc(p.objective)}</p>
-   <div class="inline">${selector}<button class="link" data-page="2">评测对比${ic('ChevronRight')}</button></div>
+   <div class="inline">${selector}<button class="link" data-round-report>本轮汇报${ic('ChevronRight')}</button></div>
   </div><div id="goalMetrics">${goalMetrics()}</div></section>`;
 }
 function policy(k){
@@ -267,6 +267,10 @@ document.addEventListener('click',e=>{
  if(!t)return;
  const d=t.dataset;
  if(d.page!=null)page(+d.page);
+ if(d.roundReport!=null){
+   page(1);
+   $('#round-report').focus();
+ }
  if(d.hypothesis!=null)highlightHypothesis(t);
  if(d.pos||d.roundToggle!=null)openBranch(t);
  if(d.parent!=null)goToArm(parentCard(+d.parent));

@@ -122,6 +122,26 @@ function roundContext(r){
    ${hypotheses?`<div class="context-row research-hypotheses"><b>研究假设</b><div class="hypothesis-list">${hypotheses}</div></div>`:''}
  </div>`;
 }
+function reportMetrics(){
+ if(!complete){
+   if(s.evaluated!==n||waiting)return '';
+   const errors=(stats.errors||[]).filter(error=>error!==s.validation_error&&error!==s.identity_warning);
+   return errors.length?`<ul class="report-errors">${errors.map(error=>`<li>${esc(error)}</li>`).join('')}</ul>`:'';
+ }
+ const primary=ev.primary.map(key=>[key,'主指标']);
+ const checks=(ev.checks||[]).map(key=>[key,'约束指标']);
+ const variants=[p.baseline,...candidates];
+ const headers=['指标',...variants.map(v=>esc(v)+(v===p.baseline?' · 基线':''))];
+ const rows=[...primary,...checks].map(([key,category])=>`<tr>
+   <th scope="row">${esc(metricTitle(key))}<small>${category}</small></th>
+   ${variants.map(v=>`<td>${cell(aggregate(v,key))}</td>`).join('')}</tr>`).join('');
+ return `<div class="report-metrics">
+   <div class="report-table-head"><span>每组 ${p.train_seeds.length} 个训练种子 · 均值${p.train_seeds.length>1?' ± 样本标准差':''}</span>
+     <button class="link" data-page="2">完整评测与配对差${ic('ChevronRight')}</button>
+   </div>
+   ${table(headers,rows)}
+ </div>`;
+}
 function roundConclusion(r){
  const current=r.round===p.round;
  const status=(r.progress_summary||'').split('　').filter(Boolean);
@@ -143,13 +163,16 @@ function roundConclusion(r){
  const review=choice?.confirmation;
  const decision=choice?(choice.before===choice.after?`保留基线 ${esc(choice.before)}`:
    `基线 ${esc(choice.before)} → ${esc(choice.after)}`):'';
- return `<div class="context-row round-conclusion"><b>实验结论</b><div>
+ return `<div class="context-row round-conclusion"${current?' id="round-report" role="region" tabindex="-1" aria-labelledby="round-report-title"':''}>
+   <b${current?' id="round-report-title"':''}>实验结论</b><div>
    ${decision?`<strong class="decision">${decision}</strong>`:''}
+   ${current&&complete&&!choice?`<strong>当前基线 ${esc(currentBaseline)}</strong>`:''}
    ${choice?.reason?`<div class="decision-reason">${esc(choice.reason)}</div>`:''}
    ${review?.candidate?`<div class="confirmation">复评 ${esc(review.candidate)} · 种子 ${esc((review.seeds||[]).join('、'))} · ${esc(review.evidence)}</div>`:''}
    ${finding?`<div class="finding">${finding}</div>`:''}
    ${status.length?`<strong>${status.map(part=>`<span>${esc(part)}</span>`).join('')}</strong>`:''}
    ${progressNotes(r)}
+   ${current?reportMetrics():''}
  </div></div>`;
 }
 function highlightHypothesis(button){

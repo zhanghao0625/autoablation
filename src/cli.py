@@ -167,7 +167,7 @@ def main(argv=None):
         if any(j["stage"] in ("failed","unknown","blocked") for j in state["jobs"]):
             return 1
         if not state["complete"] and state["evaluated"] == n:
-            print("最终统计或配对尚未通过，见 report.md", file=sys.stderr)
+            print("最终统计或配对尚未通过，见 index.html", file=sys.stderr)
             return 1
         return 0
     except scheduler.ResourcesPending as exc:

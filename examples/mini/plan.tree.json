@@ -1,0 +1,13 @@
+{
+  "project": "curve_fit",
+  "round": "round01",
+  "goal": "在相同训练预算下，降低留出数据上的预测误差。",
+  "need": "区分曲率、周期变化和两者交互带来的误差",
+  "needs": {
+    "linear": "测量线性模型的基准误差",
+    "quad": "拟合线性模型遗漏的曲率",
+    "sine": "捕捉周期性的残差",
+    "both": "同时消除曲率和周期误差"
+  },
+  "directions": {"rmse": "min", "mae": "min"}
+}

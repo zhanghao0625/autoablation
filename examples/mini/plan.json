@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "project": "curve_fit",
+  "round": "round01",
+  "adapter": "command",
+  "example_only": false,
+  "objective": "在固定训练预算下检验二次项和正弦项对验证误差的影响。数据由数学函数生成，供本地验收使用。",
+  "hypotheses": {"H1": "加入二次项可降低验证 RMSE。", "H2": "加入正弦项可降低验证 RMSE。"},
+  "baseline": "linear",
+  "train_seeds": [0, 1, 2],
+  "training": {"iterations": 120},
+  "resources": {"hosts": ["localhost"], "gpus_per_run": 0},
+  "execution": {
+    "source": "source",
+    "smoke": ["python3", "fit.py", "smoke"],
+    "train": ["python3", "fit.py", "train"],
+    "evaluate": ["python3", "evaluate.py"],
+    "max_parallel": 3, "max_retries": 1
+  },
+  "variants": {
+    "linear": {"source": "train", "quadratic": false, "sine": false},
+    "quad": {"source": "train", "quadratic": true, "sine": false},
+    "sine": {"source": "train", "quadratic": false, "sine": true},
+    "both": {"source": "train", "quadratic": true, "sine": true}
+  },
+  "contrasts": [
+    {"kind": "add_one", "hypothesis": "H1", "weights": {"quad": 1, "linear": -1}},
+    {"kind": "add_one", "hypothesis": "H2", "weights": {"sine": 1, "linear": -1}},
+    {"kind": "interaction", "hypotheses": ["H1","H2"], "weights": {"both": 1, "quad": -1, "sine": -1, "linear": 1}}
+  ],
+  "evaluation": {"checkpoint": "final", "pair_by": ["train_seed", "trial_id"], "required_outputs": ["model.json", "trials.csv"], "primary": ["rmse"], "checks": ["mae"], "descriptive": []}
+}

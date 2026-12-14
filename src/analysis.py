@@ -4,7 +4,7 @@ from html import escape
 from math import fsum, isfinite
 from statistics import mean, stdev
 
-from .design import review
+from .design import EXPERIMENT_TYPES, review
 
 
 def summarize_seeds(values):
@@ -17,13 +17,13 @@ def summarize_seeds(values):
     }
 
 
-def _number(x):
-    if isinstance(x, bool) or not isinstance(x, (str, float, int)):
-        raise ValueError("expected a real number")
-    x = float(x)
-    if not isfinite(x):
-        raise ValueError("non-finite metric")
-    return x
+def valid_metric(name, value):
+    """Apply the same domain checks to measurements, pilots and both evaluation stages."""
+    try:
+        return (type(value) in (int, float) and isfinite(value)
+                and (not name.endswith("_pct") or 0 <= value <= 100))
+    except OverflowError:
+        return False
 
 
 def _label(weights):
@@ -45,6 +45,7 @@ def analyze(plan, rows):
     }
     if not check["ok"]:
         return result
+    result["experiment_types"] = dict(plan.get("experiment_types", {}))
     seeds = plan["train_seeds"]
     expected = {(v, s) for v in plan["variants"] for s in seeds}
     result["expected"] = len(expected)
@@ -69,10 +70,12 @@ def analyze(plan, rows):
         data[key] = {}
         for metric in metrics:
             try:
-                x = _number(row.get(metric))
-                if metric.endswith("_pct") and not 0 <= x <= 100:
-                    raise ValueError("percentage out of range")
-                data[key][metric] = x
+                x = row.get(metric)
+                if isinstance(x, str):  # CSV rows
+                    x = float(x)
+                if not valid_metric(metric, x):
+                    raise ValueError("invalid metric")
+                data[key][metric] = float(x)
             except (ValueError, OverflowError):
                 errors.append(f"{variant}-s{seed} 缺少有效指标 {metric}")
     for v, s in sorted(expected - data.keys()):
@@ -116,6 +119,14 @@ def render_report(plan, analysis_result):
     title = f"{_cell(plan.get('project', ''))} · {_cell(plan.get('round', ''))}"
     lines = [f"# {title}", "", _cell(plan.get("objective", "")), "",
              f"完整记录 {r['observed']}/{r['expected']}，含复用基线。"]
+    types = r.get("experiment_types", {})
+    if types:
+        lines += ["", "## 实验类型", ""]
+        for kind, info in EXPERIMENT_TYPES.items():
+            ids = [_cell(v) for v, value in types.items() if value == kind]
+            if ids:
+                lines.append(f"- **{info['label']} {kind.title()}**　{'、'.join(ids)}")
+        lines.append("")
     lines.extend(f"- {_cell(w)}" for w in r["warnings"])
     if not r["complete"]:
         lines += ["", "**暂缓比较**。先核对以下问题，再作判断。", ""]
@@ -128,8 +139,7 @@ def render_report(plan, analysis_result):
               "百分比的差值用百分点表示。", "", "## 研究假设", ""]
     lines.extend(f"- **{_cell(k)}**　{_cell(v)}" for k, v in plan["hypotheses"].items())
     header = "| 方案或对照 | " + " | ".join(f"种子 {s}" for s in seeds) + " | 均值 | 样本标准差 |"
-    primary_heading = "全样本约束指标" if "paired" in r else "主指标"
-    for category, heading in (("primary", primary_heading), ("checks", "约束指标"), ("descriptive", "描述指标")):
+    for category, heading in (("primary", "主指标"), ("checks", "约束指标"), ("descriptive", "描述指标")):
         for metric in plan["evaluation"].get(category, []):
             lines += ["", f"## {heading} · {_cell(metric)}", "", header,
                       "|---|" + "---:|" * (len(seeds) + 2)]

@@ -6,6 +6,36 @@ from copy import deepcopy
 from itertools import product
 
 
+EXPERIMENT_TYPES = {
+    "ablation": {"label": "消融实验", "purpose": "验证某个模块是否有效"},
+    "sensitivity": {"label": "参数实验", "purpose": "确定合理的参数范围"},
+}
+
+
+def experiment_types(plan, spec=None):
+    """Resolve candidate intent separately from training factors and contrasts."""
+    spec = spec or {}
+    if "experiment_types" not in plan and "experiment_types" not in spec:
+        return {}  # Older plans did not record intent.
+    types = plan.get("experiment_types", spec.get("experiment_types"))
+    if "experiment_types" in spec and spec["experiment_types"] != types:
+        raise ValueError("计划与实验树的 experiment_types 不一致")
+    if not isinstance(types, dict):
+        raise ValueError("experiment_types 应为方案编号到实验类型的映射")
+    candidates = [v for v, c in plan["variants"].items()
+                  if v != plan["baseline"] and c["source"] == "train"]
+    missing = [v for v in candidates if v not in types]
+    extra = [v for v in types if v not in candidates]
+    if missing or extra:
+        raise ValueError("experiment_types 只标注新训练的候选方案" +
+                         (f"，缺少 {', '.join(missing)}" if missing else "") +
+                         (f"，多余 {', '.join(extra)}" if extra else ""))
+    for v, kind in types.items():
+        if not isinstance(kind, str) or kind not in EXPERIMENT_TYPES:
+            raise ValueError(f"{v} 的实验类型须为 " + "、".join(EXPERIMENT_TYPES) + " 之一")
+    return {v: types[v] for v in candidates}
+
+
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -20,6 +50,44 @@ def _parameters(config):
 
 def _changed(first, second):
     return [key for key in first if first[key] != second[key]]
+
+
+def _check_modules(plan, params):
+    """Keep the reviewed contrasts consistent with the code actually dispatched."""
+    execution = plan.get("execution")
+    if not isinstance(execution, dict) or "experiment" not in execution:
+        return
+    study = execution["experiment"]
+    required = ("modules", "changes", "parameters", "directions")
+    if (not isinstance(study, dict) or not _text(study.get("source_digest"))
+            or not all(isinstance(study.get(k), dict) for k in required)):
+        raise ValueError("模块实验缺少拆分记录")
+    from . import experiment
+    if study.get("digest") != experiment.digest(plan):
+        raise ValueError("计划与研究交付不一致，请重新生成候选")
+    base = plan["baseline"]
+    names = params.keys() - {base}
+    if (not names or study["modules"].keys() != names or plan.get("experiment_types", {}).keys() != names
+            or any(item["source"] != "train" for item in plan["variants"].values())):
+        raise ValueError("拆分模块与候选方案不一致")
+    assigned = []
+    for name, cfg in params.items():
+        if cfg.keys() != names or any(type(v) is not bool or v != (k == name) for k, v in cfg.items()):
+            raise ValueError(f"{name} 只允许启用对应的单个模块")
+        if name != base:
+            keys = study["modules"][name]
+            if not keys or not _names(keys):
+                raise ValueError(f"{name} 没有有效的改动")
+            assigned.extend(keys)
+    if len(assigned) != len(study["changes"]) or set(assigned) != study["changes"].keys():
+        raise ValueError("每处研究改动必须恰好分配给一个模块")
+    ev = plan["evaluation"]
+    if set(study["directions"]) != set(ev["primary"] + ev.get("checks", [])) or any(
+            v not in ("min", "max", "one") for v in study["directions"].values()):
+        raise ValueError("请在 directions 指定所有主指标及约束指标方向")
+    if len(plan["contrasts"]) != len(names) or not all(
+            any(c["weights"] == {name: 1, base: -1} for c in plan["contrasts"]) for name in names):
+        raise ValueError("每个模块都应与同一基线进行一次配对比较")
 
 
 def _check_contrast(spec, variants, hypotheses):
@@ -54,6 +122,20 @@ def _check_contrast(spec, variants, hypotheses):
         return "未知对照类型"
 
 
+def check_seeds(plan):
+    seeds = plan.get("train_seeds")
+    if not isinstance(seeds, list) or not seeds or any(type(s) is not int or s < 0 for s in seeds):
+        raise ValueError("train_seeds 必须是非负整数列表")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("train_seeds 不能重复")
+
+    confirmation = plan.get("confirmation_seeds", [])
+    if (not isinstance(confirmation, list) or any(type(s) is not int or s < 0 for s in confirmation)
+            or len(confirmation) != len(set(confirmation)) or
+            set(seeds).intersection(confirmation)):
+        raise ValueError("confirmation_seeds 需为与训练种子不相交且不重复的非负整数列表")
+
+
 def review(plan):
     """Check a JSON plan without modifying it. Report issues before submission."""
     errors, warnings = [], []
@@ -73,14 +155,12 @@ def review(plan):
     elif any("运行前需明确预期方向与反证条件" in text for text in hypotheses.values()):
         warnings.append("自动生成的假设需在执行前确认预期方向和反证条件")
 
-    seeds = plan.get("train_seeds")
-    if not isinstance(seeds, list) or not seeds or any(type(s) is not int or s < 0 for s in seeds):
-        errors.append("train_seeds 必须是非负整数列表")
-    elif len(set(seeds)) != len(seeds):
-        errors.append("train_seeds 不能重复")
-    elif len(seeds) == 1:
-        warnings.append("只有一个训练种子，无法估计样本标准差")
-
+    try:
+        check_seeds(plan)
+        if len(plan["train_seeds"]) == 1:
+            warnings.append("只有一个训练种子，无法估计样本标准差")
+    except ValueError as exc:
+        errors.append(str(exc))
     training = plan.get("training")
     if not isinstance(training, dict) or type(training.get("iterations")) is not int or training["iterations"] < 1:
         errors.append("training.iterations 应为正整数")
@@ -116,7 +196,7 @@ def review(plan):
         return {"ok": False, "errors": errors, "warnings": warnings}
 
     params = {}
-    reserved = {"training", "train_seeds", "seed", "iterations", "evaluation", "num_envs"}
+    reserved = {"training", "train_seeds", "seed", "iterations", "evaluation", "confirmation_seeds"}
     for name, config in variants.items():
         if not _text(name) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
             errors.append(f"方案编号无效 {name!r}")
@@ -124,6 +204,8 @@ def review(plan):
             errors.append(f"{name} 的 source 必须指定 train 或 reuse")
             continue
         factors = _parameters(config)
+        if factors.keys() & {"experiment_type", "experiment_types"}:
+            errors.append(f"{name} 的实验类型应填入顶层 experiment_types，不能作为训练因素")
         if factors.keys() & reserved:
             errors.append(f"{name} 不得覆盖共享训练预算、种子或评测设置")
         if params and factors.keys() != next(iter(params.values())).keys():
@@ -132,11 +214,25 @@ def review(plan):
             errors.append(f"{name} 与已有方案的因素完全相同")
         params[name] = factors
 
-    if not errors and "max_runs" in resources:
-        cap = resources["max_runs"]
-        jobs = sum(cfg["source"] == "train" for cfg in variants.values()) * len(seeds)
-        if type(cap) is not int or cap < jobs:
-            errors.append(f"需为 {jobs} 个训练任务提供足够的 resources.max_runs 预算")
+    if not errors:
+        for name in ("labels", "units"):
+            labels = evaluation.get(name, {})
+            if not isinstance(labels, dict) or any(not isinstance(value, str) for value in labels.values()):
+                errors.append(f"evaluation.{name} 应为指标到文本的映射")
+        try:
+            experiment_types(plan)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if not errors:
+        from . import effects, search
+        try:
+            effects.validate_policy(evaluation)
+            if not isinstance(plan.get("execution", {}), dict):
+                raise ValueError("execution 应为对象")
+            _check_modules(plan, params)
+            search.budget(plan)
+        except ValueError as exc:
+            errors.append(str(exc))
     contrasts = plan.get("contrasts")
     if not isinstance(contrasts, list) or not contrasts:
         errors.append("至少定义一个 contrasts 对照")
@@ -153,12 +249,14 @@ def review(plan):
     return {"ok": not errors, "errors": errors, "warnings": warnings}
 
 
-def generate(plan, factors):
+def generate(plan, factors, *, experiment_type=None):
     """Cross baseline plus alternate levels and create paired and 2-way contrasts.
 
     Compare each level to baseline within each background, plus pairwise
     interactions at the baseline of remaining factors. The input is preserved.
     """
+    if isinstance(plan, dict) and isinstance(plan.get("execution"), dict) and "experiment" in plan["execution"]:
+        raise ValueError("模块计划请从研究输入重新拆分并核对，避免候选与源码错配")
     result = deepcopy(plan)
     try:
         base = result["baseline"]
@@ -201,6 +299,7 @@ def generate(plan, factors):
     if limit is not None and (type(limit) is not int or requested > limit):
         raise ValueError(f"设计需要 {requested} 个训练任务，超过 max_runs={limit}")
     result["variants"] = {base: config}
+    result["experiment_types"] = {}
     result["contrasts"] = []
     keys = {}
     for i, cell in enumerate(product(*(range(len(values)) for values in levels))):
@@ -214,6 +313,13 @@ def generate(plan, factors):
         changes = {k: vals[n] for k, vals, n in zip(names, levels, cell)}
         result["variants"][name] = deepcopy({**config, **changes, "source": "train"})
         active = [axis for axis, level in enumerate(cell) if level]
+        # A switch is a module change even though bool is a subclass of int.
+        kind = experiment_type
+        if kind is None:
+            numeric = all(type(levels[axis][n]) in (int, float)
+                          for axis in active for n in (0, cell[axis]))
+            kind = "sensitivity" if numeric else "ablation"
+        result["experiment_types"][name] = kind
         for axis in active:
             other = list(cell)
             other[axis] = 0

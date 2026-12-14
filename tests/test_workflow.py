@@ -1,20 +1,21 @@
 import contextlib
+import csv
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from autoablation import cli, monitor, publish, scheduler, workspace
+from src import cli, monitor, publish, scheduler, workspace
 
-BASE = Path(__file__).resolve().parents[1]
-R18 = BASE/"examples/vbot_recovery/round18/plan.json"
-MINI = BASE/"examples/mini/plan.json"
-STAMP = "2026-12-14T13:00:00+08:00"
+FIXTURE = Path(__file__).resolve().parent / "fixture/plan.json"
+STAMP = "2025-01-01T12:00:00+08:00"
 
 
 class TestWorkflow(unittest.TestCase):
     def setUp(self):
-        self.plan=cli.read(R18)
+        self.plan=cli.read(FIXTURE)
         self.jobs=scheduler.run_plan(self.plan, Path("unused"))
         self.temp=tempfile.TemporaryDirectory()
         self.root=Path(self.temp.name)/"trial"
@@ -30,11 +31,11 @@ class TestWorkflow(unittest.TestCase):
     def test_eta(self):
         js=self.jobs[:3]
         for ix,j in enumerate(js[:2]):
-            j.update(stage="training",host="x",gpus=[ix*2,ix*2+1],step=30000-[1200,2400][ix],seconds_per_step=.1)
-        # A queued 30k job starts on the 2-minute lane. Add 3 min startup.
-        eta=monitor.estimate(js,self.plan["timing"])
-        self.assertEqual(eta["training_minutes"],55)
-        self.assertEqual(eta["evaluation_minutes"],22)
+            j.update(stage="training", host="x", gpus=[ix], step=120 - [20, 40][ix], seconds_per_step=6)
+        # A queued 12-minute job follows the 2-minute lane and a 3-minute startup.
+        eta = monitor.estimate(js, {"startup_minutes": 3, "evaluation_minutes": 4})
+        self.assertEqual(eta["training_minutes"], 17)
+        self.assertEqual(eta["evaluation_minutes"], 4)
 
     def test_gpu_conflict(self):
         for j in self.jobs[:2]:
@@ -43,32 +44,98 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(state["jobs"][0]["stage"],"unknown")
         self.assertIsNone(state["eta"])
 
-    def test_require_explicit_timezone_and_reject_bad_host(self):
+    def test_busy_gpu_exit_and_resume(self):
+        path = self.root.parent / "plan.json"
+        self.plan["execution"]["source"] = str(FIXTURE.parent / "source")
+        self.plan["resources"]["gpus_per_run"] = 1
+        workspace.write_json(path, self.plan)
+        args = ("run", path, "--out", self.root, "--execute")
+        with patch.object(scheduler, "_free", return_value=[]):
+            self.assertEqual(self.call(*args), 3)
+            self.assertEqual(self.call("snapshot", path, "--out", self.root), 3)
+            pilot = self.root.parent / "pilot"
+            self.assertEqual(self.call("measure", path, "--out", pilot, "--execute"), 3)
+            self.assertFalse((pilot / "measurement.json").exists())
+        state = cli.read(self.root / "status.json")
+        self.assertTrue(state["waiting_for_resources"])
+        self.assertFalse(state["complete"])
+        self.assertIsNone(state["eta"])
+        self.assertTrue(all(j["stage"] == "queued" and j["smoke_attempt"] == 0 for j in state["jobs"]))
+        with patch.object(scheduler, "_free", return_value=[0, 1, 2]):
+            self.assertEqual(self.call(*args), 0)
+        state = cli.read(self.root / "status.json")
+        self.assertFalse(state["waiting_for_resources"])
+        self.assertTrue(state["complete"])
+        self.assertTrue(all(j["smoke_attempt"] == j["attempt"] == 1 for j in state["jobs"]))
+
+    def test_require_explicit_timezone(self):
         with self.assertRaises(ValueError):
-            monitor.timepoint("2026-12-14T13:00:00")
-        with self.assertRaises(ValueError):
-            monitor.read_remote("not-listed","/tmp",["x"])
+            monitor.timepoint("2025-01-01T12:00:00")
+        self.assertIsNotNone(monitor.timepoint(STAMP).tzinfo)
 
     def test_counts_and_partial(self):
-        self.jobs[0].update(stage="completed",step=30000,outputs=["fall"])
+        self.jobs[0].update(stage="completed",step=120,outputs=["model.json"])
         self.jobs[1].update(stage="training",attempt=2)
         obs=self.snap(self.jobs[:-1])
         self.assertEqual(len(obs["jobs"]),12)
-        self.assertEqual(obs["reused"],3)
+        self.assertEqual(obs["reused"], 0)
+        self.plan["variants"]["linear"]["source"] = "reuse"
+        self.assertEqual(self.snap(self.jobs[3:])["reused"], 3)
         self.assertEqual(obs["evaluated"],0)
         self.assertEqual(obs["jobs"][-1]["stage"],"unknown")
         with self.assertRaises(ValueError):
-            self.snap(self.jobs+self.jobs[:1])
+            self.snap(self.jobs[3:]+self.jobs[3:4])
 
     def test_replay_rejects_invalid_identity_steps_or_stage(self):
         for fields in ({"seed": False}, {"step": 1.5}, {"stage": "unrecognized"}):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.snap([{**self.jobs[0], **fields}])
 
+    def test_external_snapshot_requires_matching_portable_plan_identity(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["review", str(FIXTURE)]), 0)
+        identity = json.loads(output.getvalue())["snapshot_identity"]
+        source = self.root.parent / "raw.json"
+        path = self.root.parent / "plan.json"
+        args = ("snapshot", path, "--from-json", source, "--out", self.root)
+        self.plan["execution"]["source"] = "/another/machine/source"
+        workspace.write_json(path, self.plan)
+        for job in self.jobs:
+            job.update(stage="completed", step=job["total"], outputs=self.plan["evaluation"]["required_outputs"])
+        rows = [dict(variant=j["variant"], seed=j["seed"], rmse=2, mae=1) for j in self.jobs]
+        raw = dict(jobs=self.jobs, generated_at=STAMP, rows=rows, verified=True)
+        for conflict in ({"project": "other"}, {"round": "other"}, {"plan_digest": "other"}):
+            with self.subTest(conflict=conflict):
+                workspace.write_json(source, {**raw, **conflict})
+                self.assertEqual(self.call(*args), 2)
+                self.assertFalse(self.root.exists())
+        workspace.write_json(source, {**raw, **identity})
+        for change in ({"dataset": "other"}, {"evaluation": {**self.plan["evaluation"], "checkpoint": "other"}}):
+            with self.subTest(change=change):
+                workspace.write_json(path, {**self.plan, **change})
+                self.assertEqual(self.call(*args), 2)
+                self.assertFalse(self.root.exists())
+        workspace.write_json(path, self.plan)
+        self.assertEqual(self.call(*args), 0)
+        state = cli.read(self.root / "status.json")
+        self.assertTrue(state["complete"])
+        self.assertEqual({k: state[k] for k in identity}, identity)
+        for missing in ({}, {"project": self.plan["project"], "round": self.plan["round"]}):
+            with self.subTest(missing=missing):
+                workspace.write_json(source, {**raw, **missing, "decision": {"after": "quad"}})
+                self.assertEqual(self.call(*args), 1)
+                state = cli.read(self.root / "status.json")
+                self.assertFalse(state["verified"])
+                self.assertFalse(state["complete"])
+                self.assertNotIn("decision", state)
+                self.assertIn("未核验", state["identity_warning"])
+                self.assertIn(state["identity_warning"], (self.root / "report.md").read_text())
+                self.assertFalse(cli.read(self.root / "analysis.json")["groups"])
+
     def test_notes_are_written_only_after_validation(self):
         source = self.root.parent / "raw.json"
         raw = {"jobs": self.jobs, "generated_at": STAMP}
-        args = ("snapshot", R18, "--from-json", source, "--out", self.root)
+        args = ("snapshot", FIXTURE, "--from-json", source, "--out", self.root)
         workspace.write_json(source, {**raw, "jobs": self.jobs + self.jobs[:1]})
         self.assertEqual(self.call(*args, "--note", "错误记录"), 2)
         self.assertFalse(self.root.exists())
@@ -89,56 +156,73 @@ class TestWorkflow(unittest.TestCase):
         self.assertNotIn("<!--DATA-->",html)
         self.assertIn("暂缓比较",(self.root/"report.md").read_text())
 
-    def test_paired_subsets_do_not_leak_into_interaction(self):
-        ev = self.plan["evaluation"]
-        rows = [{"variant":v,"seed":seed,**{k:1 for k in ev["checks"]+ev["descriptive"]}}
-                for v in self.plan["variants"] for seed in self.plan["train_seeds"]]
-        paired = [{"variant":v,"seed":seed,"pair":arm,"valid":10+idx,
-                   **{k:(3 if v==arm else idx) for k in ev["primary"]}}
-                  for idx,arm in enumerate(["18a","18b","18c","18d"])
-                  for v in ("16d",arm) for seed in range(3)]
-        _, result=publish.paired_report(self.plan,{"rows":rows,"continuity":paired})
-        self.assertTrue(result["complete"])
-        self.assertEqual(result["paired"]["18a"]["over2_pct"]["mean"],3)
-        self.assertEqual(result["paired"]["18b"]["over2_pct"]["mean"],2)
-        self.assertNotIn("over2_pct",result["contrasts"][0]["metrics"])
-        for j in self.jobs:
-            j.update(stage="completed", step=j["total"], outputs=ev["required_outputs"])
-        raw={"jobs":self.jobs,"generated_at":STAMP,"rows":rows,"continuity":paired,"verified":True}
-        self.assertTrue(publish.publish(self.plan,raw,self.root)["complete"])
-        for bad in ({"valid": 1.5}, {"seed": False}, {"over2_pct": 101}, {"over2_pct": True}):
-            with self.subTest(bad=bad):
-                broken = [{**paired[0], **bad}] + paired[1:]
-                state=publish.publish(self.plan,{**raw,"continuity":broken},self.root)
+    def test_verified_complete_pairs_required_before_reporting(self):
+        for job in self.jobs:
+            job.update(stage="completed", step=job["total"], outputs=self.plan["evaluation"]["required_outputs"])
+        rows = [dict(variant=j["variant"], seed=j["seed"], rmse=2, mae=1) for j in self.jobs]
+        raw = dict(jobs=self.jobs, generated_at=STAMP, rows=rows, verified=True)
+        self.assertTrue(publish.publish(self.plan, raw, self.root)["complete"])
+        for invalid in ({"verified":False}, {"rows":rows[1:]}, {"rows":rows + rows[:1]},
+                        {"rows":[{**rows[0],"mae":True}] + rows[1:]}):
+            with self.subTest(invalid=invalid):
+                state = publish.publish(self.plan, {**raw, **invalid}, self.root)
                 self.assertFalse(state["complete"])
-                self.assertFalse(cli.read(self.root/"analysis.json")["complete"])
-                self.assertIn("暂缓比较",(self.root/"report.md").read_text())
-                self.assertTrue(all(a["effect"]=="pending" for a in cli.read(self.root/"tree.json")["rounds"][-1]["arms"]))
-        paired[0]["valid"]=1
-        _, result=publish.paired_report(self.plan,{"rows":rows,"continuity":paired})
-        self.assertNotIn("18a",result["paired"])
+                summary = cli.read(self.root / "analysis.json")
+                self.assertFalse(summary["complete"])
+                self.assertFalse(summary["contrasts"])
+                self.assertIn("暂缓比较", (self.root / "report.md").read_text())
+                arms = cli.read(self.root / "tree.json")["rounds"][-1]["arms"]
+                self.assertTrue(all(a["effect"] == "pending" for a in arms if a["id"] != "linear"))
+
+    def test_completed_ablation_can_still_show_a_regression(self):
+        plan = cli.read(FIXTURE)
+        plan.update(train_seeds=[10, 11], baseline="old", objective="检验去除二次项对误差的影响",
+                    hypotheses={"H1": "去除二次项不会增加误差"},
+                    variants={v: {"source": "train", "quadratic": v == "old"} for v in ("old", "new")},
+                    contrasts=[{"kind": "remove_one", "hypothesis": "H1", "weights": {"new": 1, "old": -1}}],
+                    experiment_types={"new": "ablation"})
+        jobs = scheduler.run_plan(plan, self.root)
+        for job in jobs:
+            job.update(stage="completed", step=job["total"], outputs=plan["evaluation"]["required_outputs"])
+        rows = [{"variant": v, "seed": seed, "rmse": value, "mae": value}
+                for v, value in (("old", 1), ("new", 2)) for seed in plan["train_seeds"]]
+        raw = {"jobs": jobs, "generated_at": STAMP, "verified": True, "rows": rows}
+        tree = {"project": plan["project"], "goal": plan["objective"], "rounds": [],
+                "spec": {"directions": {"rmse": "min", "mae": "min"}}}
+        state = publish.publish(plan, raw, self.root, tree=tree)
+        self.assertTrue(state["complete"])
+        arm = cli.read(self.root / "tree.json")["rounds"][-1]["arms"][-1]
+        self.assertEqual((arm["experiment_type"], arm["effect"]), ("ablation", "worse"))
+        self.assertEqual(arm["deltas"], {"rmse": 1, "mae": 1})
 
     def test_generate_validate_only(self):
         path=self.root/"grid.json"
-        self.assertEqual(self.call("design", MINI, "--factors",'{"sine":[true],"quadratic":[true]}',"--out",path),0)
+        self.assertEqual(self.call("design", FIXTURE, "--factors",'{"sine":[true],"quadratic":[true]}',
+                                   "--experiment-type","ablation","--out",path),0)
         self.assertEqual(len(cli.read(path)["variants"]),4)
+        self.assertEqual(set(cli.read(path)["experiment_types"].values()), {"ablation"})
         self.assertEqual(self.call("review",path),0)
-        self.assertEqual(self.call("run",R18,"--out",self.root/"blocked","--execute"),2)
+        workspace.write_json(path, {**cli.read(path), "example_only": True})
+        self.assertEqual(self.call("run", path, "--out", self.root/"blocked", "--execute"), 2)
         self.assertFalse((self.root/"blocked").exists())
 
     def test_end_to_end_and_refuse_tampering(self):
-        args=("run",MINI,"--out",self.root)
+        args=("run",FIXTURE,"--out",self.root)
         self.assertEqual(self.call(*args),0)
         self.assertFalse(self.root.exists())
         self.assertEqual(self.call(*args,"--execute"),0)
         self.assertTrue(cli.read(self.root/"status.json")["complete"])
         snap=cli.read(self.root/"analysis.json")
+        with (self.root / "metrics.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual({r["variant"]: r["experiment_type"] for r in rows},
+                         {"linear": "", "sine": "ablation", "quad": "ablation", "both": "ablation"})
         self.assertEqual(len(snap["contrasts"]),3)
         self.assertLess(snap["groups"]["both"]["rmse"]["mean"],snap["groups"]["linear"]["rmse"]["mean"])
         self.assertEqual(self.call(*args,"--execute"),0)
         self.assertTrue(all(j["attempt"]==1 for j in cli.read(self.root/"jobs.json")))
         (self.root/"jobs"/"linear-s0"/"trials.csv").write_text("trial_id\n999\n")
-        self.assertNotEqual(self.call("snapshot",MINI,"--out",self.root),0)
+        self.assertNotEqual(self.call("snapshot",FIXTURE,"--out",self.root),0)
         self.assertFalse(cli.read(self.root/"status.json")["complete"])
 
 

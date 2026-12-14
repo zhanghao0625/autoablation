@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from autoablation import scheduler, workspace
+from src import scheduler, workspace
 
 WORKER = """
 import json, sys, os, time
@@ -41,8 +41,8 @@ elif stage == 'train':
 else:
     assert (out/'model').read_text() == str(seed)
     if case != 'missing':
-        (out/'tracking').mkdir()
-        (out/'tracking'/'summary').write_text('yes')
+        (out/'artifacts').mkdir()
+        (out/'artifacts'/'summary').write_text('yes')
     (out/'metrics.json').write_text(json.dumps({'score':float('nan') if case=='nan' else seed+1}))
     if case == 'duplicate':
         (out/'metrics.json').write_text('{"score":1,"score":2}')
@@ -63,7 +63,7 @@ class ExecutionTest(unittest.TestCase):
             "variants": {"base": {"source": "reuse"}, "new": {"source": "train"}},
             "resources": {"hosts": ["localhost"], "gpus_per_run": 0},
             "execution": {"source": str(self.src), "max_parallel": 2, "max_retries": 1},
-            "evaluation": {"required_outputs": ["model", "tracking"]},
+            "evaluation": {"required_outputs": ["model", "artifacts"]},
         }
         self.case("normal")
 
@@ -152,10 +152,14 @@ class ExecutionTest(unittest.TestCase):
         with patch.object(scheduler, "_free", return_value=[2, 4]):
             host, _, leases, _ = scheduler._reserve(self.root, ["localhost"], 2)
             self.assertEqual(host, "localhost")
-            self.assertTrue(all(j["stage"] == "queued" for j in self.run_jobs()))
+            with self.assertRaisesRegex(scheduler.ResourcesPending, "No idle GPU"):
+                self.run_jobs()
+            jobs = json.loads((self.root / "jobs.json").read_text())
+            self.assertTrue(all(j["stage"] == "queued" and j["waiting_for_resources"] for j in jobs))
             for lease in leases:
                 lease.rmdir()
-            self.assertTrue(all(j["stage"] == "completed" for j in self.run_jobs()))
+            self.assertTrue(all(j["stage"] == "completed" and not j["waiting_for_resources"]
+                                for j in self.run_jobs()))
 
     def test_ambiguous_attempt_is_never_resubmitted(self):
         self.plan["train_seeds"] = [0]

@@ -1,6 +1,6 @@
 import unittest
 
-from autoablation.effects import assess
+from src.effects import assess
 
 
 def metric(*values):
@@ -32,7 +32,7 @@ class EffectTests(unittest.TestCase):
         self.groups["arm"]["error"] = metric(4, 5)
         self.assertEqual(self.result()["effect"], "worse")
         del self.directions["score"]
-        self.assertEqual(self.result()["deltas"], {"error": 1})
+        self.assertEqual(self.result()["effect"], "neutral")
         del self.directions["error"]
         self.assertEqual(self.result()["effect"], "neutral")
 
@@ -46,37 +46,33 @@ class EffectTests(unittest.TestCase):
             self.assertEqual(self.result()["effect"], "pending")
             self.assertFalse(self.result()["deltas"])
 
-    def robot(self):
-        self.plan.update(adapter="partymimic", evaluation={
-            "primary": ["ratio", "stall_pct", "rush_pct"], "checks": ["success_pct"],
-            "recovery_target_5s_pct": 99,
-        })
-        self.directions = {"ratio": "one", "stall_pct": "min", "rush_pct": "min", "success_pct": "max"}
-        self.groups["arm"]["success_pct"] = metric(99, 100)
-        self.groups["base"]["success_pct"] = metric(97, 99)
-        # The baseline mean is 1 already. Each seed gets closer to 1 in the new arm.
-        self.state["continuity"] = [
-            dict(pair="arm", variant=v, seed=i, valid=10 + i, ratio=x, stall_pct=5, rush_pct=6)
-            for v, values in [("base", [0.5, 1.5]), ("arm", [1.25, 1.25])]
-            for i, x in enumerate(values)
-        ] + [dict(pair="arm", seed="pooled"), dict(pair="other", variant="base", seed=0)]
-
-    def test_compare_distance_per_seed_and_keep_raw_deltas(self):
-        self.robot()
+    def test_direction_per_seed_and_absolute_limits(self):
+        self.groups["base"]["error"] = metric(.5, 1.5)
+        self.groups["arm"]["error"] = metric(1.25, 1.25)
+        self.directions["error"] = "one"
         self.assertEqual(self.result()["effect"], "better")
-        self.assertEqual(self.result()["deltas"]["ratio"], 0.25)
-        self.groups["arm"]["success_pct"] = metric(98, 99)
+        self.assertEqual(self.result()["deltas"]["error"], .25)
+        self.plan["evaluation"]["policy"] = {"score": {"floor": 7}}
         self.assertEqual(self.result()["effect"], "mixed")
-        self.assertIn("99%", self.result()["evidence"])
-        del self.directions["success_pct"]
+
+    def test_noise_margin_constraint_and_tiny_gain(self):
+        self.groups["arm"]["error"] = metric(3-1e-10, 4-1e-10)
+        self.assertEqual(self.result()["effect"], "neutral")
+        self.groups["arm"]["error"] = metric(2, 5)
+        self.assertEqual(self.result()["effect"], "neutral")
+        self.groups["arm"]["score"] = metric(4.9, 5.9)
+        self.assertEqual(self.result()["effect"], "worse")
+        self.groups["arm"]["error"] = metric(2, 3)
+        self.plan["evaluation"]["policy"] = {"score": {"tolerance": .2}, "error": {"min_gain": 1.1}}
+        self.assertEqual(self.result()["effect"], "neutral")
+        self.plan["evaluation"]["policy"]["error"]["min_gain"] = 1
+        self.assertEqual(self.result()["effect"], "better")
+        self.groups["arm"]["error"] = metric(0, 4.1)
         self.assertEqual(self.result()["effect"], "neutral")
 
-    def test_invalid_pairs(self):
-        for change in [{"valid": 0}, {"valid": 9}, {"pair": "other"}, {"seed": "pooled"},
-                       {"ratio": None}, {"stall_pct": 101}, {"seed": 1}]:
-            self.robot()
-            self.state["continuity"][0].update(change)
-            self.assertEqual(self.result()["effect"], "pending")
-        self.robot()
-        self.state["continuity"].append(self.state["continuity"][0])
-        self.assertEqual(self.result()["effect"], "pending")
+    def test_holdout_must_reproduce_the_declared_metric(self):
+        self.plan["evaluation"].update(primary=["error", "score"], checks=[])
+        self.plan["execution"] = {"experiment": {"targets": {"arm": "error"}}}
+        self.assertEqual(self.result()["effect"], "better")
+        self.groups["arm"]["error"] = self.groups["base"]["error"]
+        self.assertEqual(self.result()["effect"], "neutral")

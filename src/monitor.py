@@ -4,15 +4,38 @@ import json
 import math
 import re
 import statistics
-import subprocess
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timedelta
 
-CST = timezone(timedelta(hours=8))
+from . import workspace
+
+
+def snapshot_identity(plan):
+    """Bind a snapshot to the plan, independent of the path to the local source copy."""
+    if "execution" in plan:
+        plan = {**plan, "execution": {**plan["execution"], "source": "source"}}
+    return {"project": plan["project"], "round": plan["round"],
+            "plan_digest": workspace.plan_digest(plan)}
+
+
+def import_snapshot(plan, raw):
+    if not isinstance(raw, dict):
+        raise ValueError("外部快照应为 JSON 对象")
+    identity = snapshot_identity(plan)
+    for key, expected in identity.items():
+        if key in raw and raw[key] != expected:
+            raise ValueError(f"外部快照的 {key} 与当前计划不一致")
+    if not identity.keys() <= raw.keys():
+        return {**raw, "verified": False, "identity_warning": "外部快照缺少计划身份，仅展示未核验数据"}
+    return raw
+
+
+def waiting_for_resources(jobs):
+    return (all(j["stage"] in ("completed", "queued") for j in jobs)
+            and any(j["stage"] == "queued" and j.get("waiting_for_resources") for j in jobs))
 
 
 def now():
-    return datetime.now(CST).isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def timepoint(value):
@@ -20,21 +43,6 @@ def timepoint(value):
     if stamp.tzinfo is None:
         raise ValueError("请指定时区，例如 +08:00")
     return stamp
-
-
-def read_remote(host, root, allowed_hosts):
-    """No shell interpolation of arbitrary paths and no remote temp files."""
-    if host not in allowed_hosts or not re.fullmatch(r"[\w][\w.-]*", host):
-        raise ValueError("主机超出计划范围")
-    if not re.fullmatch(r"/[\w./-]+", root) or ".." in Path(root).parts:
-        raise ValueError("需指定无空格的远程绝对路径")
-    script = Path(__file__).with_name("partymimic.py").read_bytes()
-    proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
-         "python3", "-B", "-", root], input=script, capture_output=True, timeout=100, check=False)
-    if proc.returncode:
-        raise RuntimeError(proc.stderr.decode(errors="replace")[-600:])
-    return json.loads(proc.stdout)
 
 
 def local_state(root):
@@ -160,14 +168,16 @@ def summarize(plan, raw, next_check=None):
                     for conflict in (j,occupied[key]):
                         conflict.update(stage="unknown",error="多个在训任务声明同一张 GPU，请核验")
                 occupied[key] = j
-    eta = estimate(jobs, plan.get("timing", {}))
+    waiting = waiting_for_resources(jobs)
+    eta = None if waiting else estimate(jobs, plan.get("timing", {}))
     if eta:
         finish = stamp + timedelta(minutes=eta["training_minutes"]+eta["evaluation_minutes"])
         eta.update(finish=finish.isoformat(timespec="seconds"), suggested_check=(
             finish+timedelta(minutes=eta["margin_minutes"])).isoformat(timespec="seconds"))
     if next_check:
-        next_check = timepoint(next_check).astimezone(CST).isoformat(timespec="seconds")
-    return {**raw, "jobs": jobs, "eta": eta, "next_check": next_check,
+        next_check = timepoint(next_check).isoformat(timespec="seconds")
+    return {**raw, **snapshot_identity(plan), "jobs": jobs, "eta": eta, "next_check": next_check,
+            "waiting_for_resources": waiting,
             "trained": sum(j["stage"] in ("completed", "evaluating") and j["step"]==total for j in jobs),
             "evaluated": sum(j["stage"]=="completed" for j in jobs),
             "reused": sum(c["source"]=="reuse" for c in plan["variants"].values())*len(plan["train_seeds"])}

@@ -1,11 +1,12 @@
 """Fail-closed checks for published metrics from independent evaluation commands."""
 import csv
 import json
-import math
 import re
+import shutil
+import tempfile
 from pathlib import Path
 
-from . import workspace
+from . import analysis, workspace
 
 
 def _json(path):
@@ -45,9 +46,12 @@ def read_metrics(plan, d):
     data = _json(d / "metrics.json")
     if not isinstance(data, dict) or not data or not required.issubset(data):
         raise ValueError(f"缺少约定指标 {d.name}")
-    if ({"variant", "seed"} & data.keys() or
-            any(type(v) not in (int, float) or not math.isfinite(v) for v in data.values())):
-        raise ValueError(f"评测表必须为不含种子和方案名的有限数值字典 {d.name}")
+    if {"variant", "seed"} & data.keys():
+        raise ValueError(f"评测表不能包含种子或方案名 {d.name}")
+    for key, value in data.items():
+        if not analysis.valid_metric(key, value):
+            requirement = "0 到 100 之间的百分数" if key.endswith("_pct") else "有限数值"
+            raise ValueError(f"{d.name} 的 {key} 必须为{requirement}")
     return data
 
 
@@ -94,13 +98,24 @@ def validate_trials(plan, run_dir):
             raise ValueError(f"配对样本不匹配 {path}")
 
 
-def _check_execution(job, d, plan, seed, variant):
+def _expected_digest(plan, root, variant):
+    from .experiment import materialize
+
+    with tempfile.TemporaryDirectory() as temp:
+        code = Path(temp) / "code"
+        shutil.copytree(root / "source", code)
+        config = materialize(plan, variant, code)
+        return workspace.plan_digest([workspace.fingerprint(code), config])
+
+
+def _check_execution(job, d, plan, seed, variant, expected_digest):
     required = plan["evaluation"].get("required_outputs", [])
     total = plan["training"]["iterations"]
     if (job.get("variant") != variant or job.get("seed") != seed or job.get("stage") != "completed"
             or job.get("step") != total or job.get("total") != total
             or not set(required).issubset(job.get("outputs", []))):
-        raise ValueError(f"训练或评测未完成 {d.name}")
+        detail = f" · {job['error']}" if job.get("error") else ""
+        raise ValueError(f"训练或评测未完成 {d.name}{detail}")
     attempt = job.get("attempt")
     if type(attempt) is not int or attempt < 1:
         raise ValueError(f"尝试编号无效 {d.name}")
@@ -111,6 +126,9 @@ def _check_execution(job, d, plan, seed, variant):
     if (not isinstance(receipt, dict) or receipt.get("id") != d.name or receipt.get("attempt") != attempt
             or receipt.get("stage") != "completed" or receipt.get("exit_codes") != {"train": 0, "evaluate": 0}):
         raise ValueError(f"尝试退出状态无效 {d.name}")
+    if expected_digest and (receipt.get("input_digest") != expected_digest
+                            or receipt.get("plan_digest") != workspace.plan_digest(plan)):
+        raise ValueError(f"任务输入与已审查的代码或参数不一致 {d.name}")
     validate_outputs(plan, out)
     tables = ["metrics.json"]
     if any(k != "train_seed" for k in plan["evaluation"].get("pair_by", [])):
@@ -145,10 +163,12 @@ def collect(plan, run_dir):
     if len(jobs) != len(records) or jobs.keys() != expected:
         raise ValueError("任务重复、缺失或不属于本计划")
 
-    rows = []
+    rows, inputs = [], {}
     for variant, seed, source, d in tasks:
         if source == "train":
-            _check_execution(jobs[d.name], d, plan, seed, variant)
+            if variant not in inputs and "execution" in plan:
+                inputs[variant] = _expected_digest(plan, root, variant)
+            _check_execution(jobs[d.name], d, plan, seed, variant, inputs.get(variant))
         data = read_metrics(plan, d)
         rows.append(dict(variant=variant, seed=seed, **data))
     try:

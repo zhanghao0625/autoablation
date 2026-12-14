@@ -6,11 +6,10 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from autoablation import cli, lineage, scheduler, workspace
+from src import cli, lineage, scheduler, workspace
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-R18 = EXAMPLES / "vbot_recovery/round18/plan.json"
-MINI = EXAMPLES / "mini/plan.json"
+FIXTURE = Path(__file__).resolve().parent / "fixture"
+MINI = FIXTURE / "plan.json"
 STAMP = "2026-12-14T14:00:00+08:00"
 
 
@@ -36,38 +35,97 @@ class LineageTests(unittest.TestCase):
         self.call(0, "snapshot", path, "--out", out, "--from-json", raw, *args)
         return cli.read(out / "tree.json")
 
+    def replay_plan(self):
+        plan = cli.read(MINI)
+        plan.update(project="branch", round="round03")
+        base = plan["baseline"]
+        plan["variants"][base]["source"] = "reuse"
+        workspace.write_json(self.plan, plan)
+        parent = {"round": "round01", "variant": base}
+        spec = cli.read(MINI.with_suffix(".tree.json"))
+        spec["needs"].pop(base)
+        spec.update(
+            project=plan["project"], round=plan["round"], parent=parent,
+            evidence_from=[{"round": "round02", "variant": "other"}],
+            history=[
+                {"round": "round01", "need": "初始比较", "started_at": STAMP,
+                 "progress_note": "形成基线", "arms": [
+                     {"id": "initial", "need": "初始对照"},
+                     {"id": base, "need": "降低误差", "effect": "better", "evidence": "误差下降"}]},
+                {"round": "round02", "need": "改进目标", "parent": parent,
+                 "progress_note": "保留原基线", "arms": [
+                     {"id": "other", "need": "减少偏差", "effect": "worse", "evidence": "误差上升"}]},
+            ],
+        )
+        workspace.write_json(self.sidecar, spec)
+        return spec
+
     def test_reused_parent_is_not_duplicated_and_unverified_arms_are_pending(self):
-        out = self.root / "round18"
-        tree = self.snapshot(R18, out)
-        self.assertEqual([r["round"] for r in tree["rounds"]], ["round16", "round17", "round18"])
-        r16, r17, r18 = tree["rounds"]
-        for r in (r17, r18):
-            self.assertEqual(r["parent"], {"round": "round16", "variant": "16d"})
-        self.assertEqual({a["id"] for a in r18["arms"]}, {"18a", "18b", "18c", "18d"})
-        self.assertEqual({a["effect"] for a in r18["arms"]}, {"pending"})
-        self.assertEqual(r18["hypotheses"], cli.read(R18)["hypotheses"])
-        self.assertEqual({a["id"]: a["hypothesis_ids"] for a in r18["arms"]},
-                         {"18a": ["H1"], "18b": ["H2"], "18c": ["H1", "H2"], "18d": ["H1"]})
+        config = self.replay_plan()
+        out = self.root / "out"
+        tree = self.snapshot(self.plan, out)
+        self.assertEqual([r["round"] for r in tree["rounds"]], ["round01", "round02", "round03"])
+        first, prior, current = tree["rounds"]
+        for r in (prior, current):
+            self.assertEqual(r["parent"], config["parent"])
+        self.assertEqual(current["evidence_from"], config["evidence_from"])
+        self.assertEqual({a["effect"] for a in current["arms"]}, {"pending"})
+        self.assertEqual(current["hypotheses"], cli.read(self.plan)["hypotheses"])
+        self.assertEqual({a["id"]: a["hypothesis_ids"] for a in current["arms"]},
+                         {"quad": ["H1"], "sine": ["H2"], "both": ["H1", "H2"]})
         self.assertTrue(all(a["need"] for r in tree["rounds"] for a in r["arms"]))
-        effects = {a["id"]: a["effect"] for r in (r16, r17) for a in r["arms"]}
-        self.assertEqual((effects["16d"], effects["17a"]), ("better", "worse"))
+        self.assertEqual((first["arms"][-1]["effect"], prior["arms"][0]["effect"]), ("better", "worse"))
         html = (out / "index.html").read_text(encoding="utf-8")
         payload = html.split('<script id="data" type="application/json">')[1].split("</script>")[0]
         self.assertEqual(json.loads(payload)["tree"], tree)
-        self.assertEqual(self.snapshot(R18, out), tree)
+        self.assertEqual(self.snapshot(self.plan, out), tree)
+
+    def test_sidecar_preserves_pinned_plan_and_replays_candidate_types(self):
+        plan = cli.read(MINI)
+        spec = cli.read(MINI.with_suffix(".tree.json"))
+        types = {"quad": "ablation", "sine": "ablation", "both": "ablation"}
+        spec["experiment_types"] = types
+        workspace.write_json(self.plan, plan)
+        workspace.write_json(self.sidecar, spec)
+        self.assertEqual(json.loads(self.call(0, "review", self.plan))["experiment_types"], types)
+        out = self.root / "typed"
+        tree = self.snapshot(self.plan, out)
+        arms = tree["rounds"][-1]["arms"]
+        self.assertEqual({a["id"]: a["experiment_type"] for a in arms if "experiment_type" in a}, types)
+        self.assertNotIn("experiment_types", cli.read(out / "plan.json"))
+        self.assertEqual(cli.read(out / "analysis.json")["experiment_types"], types)
+        for job in cli.read(out / "status.json")["jobs"]:
+            self.assertEqual(job.get("experiment_type"), types.get(job["variant"]))
+        self.call(0, "snapshot", out / "plan.json", "--out", out, "--from-json", out / "status.json")
+        self.assertEqual(cli.read(out / "tree.json"), tree)
+        self.assertIn("消融实验 Ablation", (out / "report.md").read_text())
+
+    def test_reject_conflicts_incomplete_sidecar_and_invalid_history(self):
+        plan = cli.read(MINI)
+        spec = cli.read(MINI.with_suffix(".tree.json"))
+        workspace.write_json(self.plan, plan)
+        for bad in ({"experiment_types": {"quad": "ablation"}},
+                    {"history": [{"round": "older", "need": "旧需求", "arms": [
+                        {"id": "old", "need": "旧方案", "experiment_type": "smoke"}]}]}):
+            workspace.write_json(self.sidecar, {**spec, **bad})
+            self.call(2, "review", self.plan)
+        workspace.write_json(self.sidecar, spec)
+        workspace.write_json(self.plan, {**plan, "experiment_types": {**spec["experiment_types"], "quad": "sensitivity"}})
+        self.assertIn("不一致", self.call(2, "review", self.plan))
 
     def test_progress_keeps_last_note_and_waits_for_verification(self):
-        out = self.root / "round18"
+        self.replay_plan()
+        out = self.root / "out"
         out.mkdir()
         (out/"研究进度.md").write_text("## 2026-12-14T12:30:00+08:00\n\n准备短训\n"
                                    "## 2026-12-14T13:00:00+08:00\n\n目前在训。\n", encoding="utf-8")
-        tree = self.snapshot(R18, out)
-        r16, r17, r18 = tree["rounds"]
-        self.assertIn("16d", r16["progress_note"])
-        self.assertIn("17a", r17["progress_note"])
-        self.assertEqual(r18["progress_note"], "目前在训。")
-        self.assertIn("训练完成 0/12", r18["progress_summary"])
-        self.assertEqual(self.snapshot(R18, out), tree)
+        tree = self.snapshot(self.plan, out)
+        first, prior, current = tree["rounds"]
+        self.assertEqual(first["progress_note"], "形成基线")
+        self.assertEqual(prior["progress_note"], "保留原基线")
+        self.assertEqual(current["progress_note"], "目前在训。")
+        self.assertIn("训练完成 0/9", current["progress_summary"])
+        self.assertEqual(self.snapshot(self.plan, out), tree)
         state = {"jobs": [{"stage": "completed"}], "trained": 1, "evaluated": 1, "complete": False}
         self.assertIn("评测齐全 1/1", lineage._progress(state))
         self.assertIn("等待最终核验", lineage._progress(state))
@@ -75,6 +133,9 @@ class LineageTests(unittest.TestCase):
         self.assertIn("待核验统计与配对结果", lineage._progress(state))
         state["complete"] = True
         self.assertIn("结果已核验", lineage._progress(state))
+        state.update(complete=False, waiting_for_resources=True, validation_error="复评等待 GPU 资源")
+        self.assertIn("等待资源", lineage._progress(state))
+        self.assertNotIn("核验异常", lineage._progress(state))
 
     def test_legacy_plan_uses_hypotheses_without_guessing_metric_directions(self):
         plan = cli.read(MINI)
@@ -91,6 +152,7 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(arms["both"]["hypothesis_ids"], ["H1", "H2"])
         self.assertEqual(arms["quad"]["need"], plan["hypotheses"]["H1"])
         self.assertEqual(arms["both"]["effect"], "neutral")
+        self.assertFalse(any("experiment_type" in arm for arm in arms.values()))
 
     def test_distinct_user_goals_and_round_local_hypotheses_survive_replay(self):
         plan = cli.read(MINI)
@@ -145,8 +207,16 @@ class LineageTests(unittest.TestCase):
 
     def test_previous_tree_import_then_local_replay(self):
         first = self.root / "first"
-        prior = self.snapshot(MINI, first)
         plan = cli.read(MINI)
+        old_display = {"labels": {"rmse": "初始误差"}, "units": {"rmse": "mm"}}
+        new_display = {"labels": {"rmse": "误差"}, "units": {"rmse": "m"}}
+        plan["evaluation"].update(old_display)
+        first_plan = self.root / "first.json"
+        workspace.write_json(first_plan, plan)
+        workspace.write_json(first_plan.with_suffix(".tree.json"), cli.read(MINI.with_suffix(".tree.json")))
+        prior = self.snapshot(first_plan, first)
+        self.assertEqual(prior["rounds"][0]["metric_display"], old_display)
+        plan["evaluation"].update(new_display)
         plan.update(round="round02", baseline="both")
         plan["variants"]["both"]["source"] = "reuse"
         workspace.write_json(self.plan, plan)
@@ -158,11 +228,15 @@ class LineageTests(unittest.TestCase):
         spec.update(round="round02", need="检验移除单个特征的影响",
                     parent={"round": "round01", "variant": "both"})
         workspace.write_json(self.sidecar, spec)
+        self.assertIn("缺少 linear，多余 both", self.call(2, "review", self.plan, *previous))
+        spec["experiment_types"] = {v: "ablation" for v in spec["needs"]}
+        workspace.write_json(self.sidecar, spec)
         self.call(0, "review", self.plan, *previous)
         out = self.root / "second"
         tree = self.snapshot(self.plan, out, *previous)
         self.assertEqual(tree["goal"], prior["goal"])
         self.assertEqual(tree["rounds"][:-1], prior["rounds"])
+        self.assertEqual(tree["rounds"][-1]["metric_display"], new_display)
         self.assertEqual(tree["rounds"][-1]["need"], spec["need"])
         self.assertEqual(tree["rounds"][-1]["parent"], spec["parent"])
         self.assertNotIn("both", [a["id"] for a in tree["rounds"][-1]["arms"]])
@@ -172,9 +246,7 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(cli.read(out / "tree.json"), tree)
 
     def test_local_tree_overrides_example_without_modifying_it(self):
-        workspace.write_json(self.plan, cli.read(R18))
-        example = cli.read(R18.with_suffix(".tree.json"))
-        workspace.write_json(self.sidecar, example)
+        example = self.replay_plan()
         local = self.plan.with_suffix(".tree.local.json")
         workspace.write_json(local, {**example, "need": "本地轮次目标"})
         self.assertEqual(lineage.load(cli.read(self.plan), self.plan)["spec"]["need"], "本地轮次目标")
@@ -182,24 +254,37 @@ class LineageTests(unittest.TestCase):
         workspace.write_json(local, {})
         self.call(2, "review", self.plan)
 
+    def test_legacy_deltas_keep_their_own_units_when_available(self):
+        spec = self.replay_plan()
+        old, previous = spec["history"]
+        old["arms"][-1]["deltas"] = {"rmse": -1}
+        previous["arms"][0]["deltas"] = {"rmse": 2}
+        previous["metric_display"] = {"units": {"rmse": "mm"}}
+        workspace.write_json(self.sidecar, spec)
+        tree = self.snapshot(self.plan, self.root / "out")
+        rows = lineage.search(tree, "rmse")
+        self.assertNotIn("metric_display", rows[0])
+        self.assertEqual(rows[1]["metric_display"], previous["metric_display"])
+        self.assertEqual(rows[1]["deltas"], {"rmse": 2})
+
     def test_reject_bad_branches_before_publishing(self):
-        workspace.write_json(self.plan, cli.read(R18))
         for edit in [
             lambda s: s.update(project="unrelated"),
             lambda s: s.update(need=" "),
-            lambda s: s["needs"].pop("18c"),
+            lambda s: s["needs"].pop("both"),
             lambda s: s["needs"].update(extra="not in plan"),
-            lambda s: s["directions"].update(stable_s_p50="min"),
-            lambda s: s["directions"].update(over2_pct="bad"),
-            lambda s: s["parent"].update(variant="16a"),
-            lambda s: s["parent"].update(round="round19"),
-            lambda s: s["history"][0].update(parent={"round": "round17", "variant": "17a"}),
+            lambda s: s["directions"].update(unknown="min"),
+            lambda s: s["directions"].update(rmse="bad"),
+            lambda s: s["parent"].update(variant="initial"),
+            lambda s: s["parent"].update(round="future"),
+            lambda s: s["history"][0].update(parent={"round": "round02", "variant": "other"}),
+            lambda s: s["history"][0].update(metric_display={"units": {"rmse": 1}}),
             lambda s: s["history"][0]["arms"][-1].pop("evidence"),
-            lambda s: s["history"][0]["arms"][1].update(id="16a"),
+            lambda s: s["history"][0]["arms"][1].update(id="initial"),
             lambda s: s["history"].append(s["history"][0]),
             lambda s: s.update(started_at="2026-12-14T07:00:00+08:00"),
         ]:
-            spec = cli.read(R18.with_suffix(".tree.json"))
+            spec = self.replay_plan()
             edit(spec)
             with self.subTest(spec=spec["round"], mutation=edit):
                 workspace.write_json(self.sidecar, spec)
@@ -208,10 +293,11 @@ class LineageTests(unittest.TestCase):
     def test_reject_foreign_or_conflicting_history(self):
         first = self.root / "first"
         self.snapshot(MINI, first)
-        self.call(2, "review", R18, "--previous-tree", first / "tree.json")
+        self.replay_plan()
+        self.assertIn("跨项目", self.call(2, "review", self.plan, "--previous-tree", first / "tree.json"))
         out = self.root / "out"
-        self.snapshot(R18, out)
-        self.call(2, "review", R18, "--previous-tree", out / "tree.json")
+        self.snapshot(self.plan, out)
+        self.assertIn("不能同时", self.call(2, "review", self.plan, "--previous-tree", out / "tree.json"))
 
     def test_corrupt_saved_context_is_reported_before_publish(self):
         out = self.root / "out"

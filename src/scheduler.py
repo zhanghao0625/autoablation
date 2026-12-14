@@ -12,13 +12,17 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import evaluator, workspace
+from . import evaluator, experiment, monitor, search, workspace
 
 _LOCAL = {"local", "localhost", "127.0.0.1"}
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _ID = re.compile(r"[\w][\w.-]*")
 _SSH = ["ssh", "-oBatchMode=yes", "-oConnectTimeout=10"]
 _OOM = re.compile(r"out of memory|\bOOM\b", re.IGNORECASE)
+
+
+class ResourcesPending(RuntimeError):
+    """The finite scheduler exited with queued work and no available GPU group."""
 
 
 def _now():
@@ -45,7 +49,7 @@ def _jobs(plan):
 
 
 def _validate(plan):
-    if plan.get("example_only") or plan.get("adapter") == "partymimic":
+    if plan.get("example_only") or plan.get("adapter", "command") != "command":
         raise ValueError("Read-only example. Prepare an executable plan first.")
     cfg = plan.get("execution") or {}
     for stage in ("smoke", "train", "evaluate"):
@@ -97,7 +101,7 @@ def _reserve(root, hosts, width):
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             reason = f"{host} unavailable: {exc}"
             continue
-        location = root.parent / ".aa-gpus" / ("local" if host in _LOCAL else host)
+        location = workspace.lease_root(root) / ".aa-gpus" / ("local" if host in _LOCAL else host)
         location.mkdir(parents=True, exist_ok=True)
         for gpu in free:
             lease = location / str(gpu)
@@ -145,7 +149,6 @@ def _attempt(plan, root, job, smoke, update):
     output = base / "out"
     env = {"AA_JOB_ID": job["id"], "AA_SEED": str(job["seed"]),
            "AA_VARIANT": job["variant"], "AA_ATTEMPT": str(number),
-           "AA_VARIANT_JSON": json.dumps(plan["variants"][job["variant"]]),
            "AA_ITERATIONS": str(job["total"]), "AA_OUTPUT_DIR": str(output),
            "CUDA_VISIBLE_DEVICES": ",".join(map(str, job["gpus"])),
            "PYTHONDONTWRITEBYTECODE": "1"}
@@ -153,6 +156,10 @@ def _attempt(plan, root, job, smoke, update):
                  started=_now(), exit_codes={})
     status = {"stage": "unknown", "error": "Interrupted"}
     try:
+        variant = experiment.materialize(plan, job["variant"], base / "code")
+        entry["plan_digest"] = workspace.plan_digest(plan)
+        entry["input_digest"] = workspace.plan_digest([workspace.fingerprint(base / "code"), variant])
+        env["AA_VARIANT_JSON"] = json.dumps(variant)
         for phase in (["smoke"] if smoke else ["train", "evaluate"]):
             cwd = base / "code"
             if phase == "evaluate":
@@ -221,12 +228,12 @@ def _dispatch(plan, root, jobs, pending, smoke):
                 if not host:
                     if not running:
                         for job in pending:
-                            update(job, stage="queued", error=reason)
+                            update(job, stage="queued", error=reason, waiting_for_resources=True)
                         return
                     break
                 hosts.rotate(-1)
                 job = pending.popleft()
-                update(job, host=host, gpus=gpus)
+                update(job, host=host, gpus=gpus, waiting_for_resources=False)
                 task = pool.submit(_attempt, plan, root, job, smoke, update)
                 running[task] = job, leases
             if running:
@@ -240,8 +247,12 @@ def _dispatch(plan, root, jobs, pending, smoke):
                         pending.append(job)
 
 
-def run_plan(plan: dict, run_dir: Path, *, execute=False) -> list:
+def run_plan(plan: dict, run_dir: Path, *, execute=False, _internal=False) -> list:
     """Dry run by default. Re-entering an existing run schedules only queued work."""
+    if not _internal and "experiment" in plan.get("execution", {}):
+        source = Path(plan["execution"]["source"])
+        experiment.verify(plan, source.parent / "plan.json")
+    search.budget(plan)
     jobs = _jobs(plan)
     if not execute:
         return jobs
@@ -250,7 +261,10 @@ def run_plan(plan: dict, run_dir: Path, *, execute=False) -> list:
     with workspace.exclusive_run(root):
         if (root / "jobs").is_symlink() or any((root / "jobs" / j["id"]).is_symlink() for j in jobs):
             raise ValueError("Refusing linked job directories")
-        workspace.prepare(plan, root)
+        manifest = workspace.prepare(plan, root)
+        study = plan["execution"].get("experiment")
+        if study and workspace.plan_digest(manifest["files"]) != study["source_digest"]:
+            raise ValueError("基线快照与拆分时不一致")
         previous = root / "jobs.json"
         if previous.exists():
             saved = json.loads(previous.read_text(encoding="utf-8"))
@@ -267,4 +281,7 @@ def run_plan(plan: dict, run_dir: Path, *, execute=False) -> list:
         if all(j["smoke_passed"] for j in jobs):
             work = deque(j for j in jobs if j["stage"] == "queued")
             _dispatch(plan, root, jobs, work, False)
+        if monitor.waiting_for_resources(jobs):
+            reason = next(j["error"] for j in jobs if j.get("waiting_for_resources"))
+            raise ResourcesPending(reason)
         return jobs

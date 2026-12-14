@@ -48,10 +48,6 @@ def _parameters(config):
     return {k: v for k, v in config.items() if k != "source"}
 
 
-def _changed(first, second):
-    return [key for key in first if first[key] != second[key]]
-
-
 def _check_modules(plan, params):
     """Keep the reviewed contrasts consistent with the code actually dispatched."""
     execution = plan.get("execution")
@@ -104,15 +100,16 @@ def _check_contrast(spec, variants, hypotheses):
         return "差值权重应为 +1 和 -1，且总和为零"
 
     configs = [variants[key] for key in weights]
-    factors = {k for config in configs[1:] for k in _changed(configs[0], config)}
+    first = configs[0]
+    factors = {k for k in first if any(other[k] != first[k] for other in configs[1:])}
     if spec.get("kind") == "interaction":
         if len(weights) != 4 or len(factors) != 2:
             return "二阶交互需要两个因素和四个不同组合"
         # With distinct cells, both levels cancelling on each axis implies
         # a complete 2 × 2 rectangle with opposite signs on adjacent corners.
         for key in factors:
-            same = [weights[v] for v in weights if variants[v][key] == configs[0][key]]
-            other = [c[key] for c in configs if c[key] != configs[0][key]]
+            same = [weights[v] for v in weights if variants[v][key] == first[key]]
+            other = [c[key] for c in configs if c[key] != first[key]]
             if len(same) != 2 or sum(same) or other[0] != other[1]:
                 return "交互项须覆盖 2 × 2 全部组合，每个因素的同一水平权重相消"
     elif spec.get("kind") in ("add_one", "remove_one", "replacement", "sensitivity"):
@@ -122,7 +119,8 @@ def _check_contrast(spec, variants, hypotheses):
         return "未知对照类型"
 
 
-def check_seeds(plan):
+def check_training(plan):
+    """Validate the inputs shared by baseline measurement, screening and formal runs."""
     seeds = plan.get("train_seeds")
     if not isinstance(seeds, list) or not seeds or any(type(s) is not int or s < 0 for s in seeds):
         raise ValueError("train_seeds 必须是非负整数列表")
@@ -134,6 +132,13 @@ def check_seeds(plan):
             or len(confirmation) != len(set(confirmation)) or
             set(seeds).intersection(confirmation)):
         raise ValueError("confirmation_seeds 需为与训练种子不相交且不重复的非负整数列表")
+    training = plan.get("training")
+    if not isinstance(training, dict) or type(training.get("iterations")) is not int or training["iterations"] < 1:
+        raise ValueError("training.iterations 应为正整数")
+    resources = plan.get("resources", {})
+    width = resources.get("gpus_per_run", 0) if isinstance(resources, dict) else None
+    if type(width) is not int or width < 0:
+        raise ValueError("resources.gpus_per_run 应为非负整数")
 
 
 def review(plan):
@@ -156,18 +161,11 @@ def review(plan):
         warnings.append("自动生成的假设需在执行前确认预期方向和反证条件")
 
     try:
-        check_seeds(plan)
+        check_training(plan)
         if len(plan["train_seeds"]) == 1:
             warnings.append("只有一个训练种子，无法估计样本标准差")
     except ValueError as exc:
         errors.append(str(exc))
-    training = plan.get("training")
-    if not isinstance(training, dict) or type(training.get("iterations")) is not int or training["iterations"] < 1:
-        errors.append("training.iterations 应为正整数")
-    resources = plan.get("resources", {})
-    width = resources.get("gpus_per_run", 0) if isinstance(resources, dict) else None
-    if type(width) is not int or width < 0:
-        errors.append("resources.gpus_per_run 应为非负整数")
 
     evaluation = plan.get("evaluation")
     if not isinstance(evaluation, dict) or not evaluation.get("primary"):
@@ -230,7 +228,7 @@ def review(plan):
             if not isinstance(plan.get("execution", {}), dict):
                 raise ValueError("execution 应为对象")
             _check_modules(plan, params)
-            search.budget(plan)
+            budget = search.budget(plan)
         except ValueError as exc:
             errors.append(str(exc))
     contrasts = plan.get("contrasts")
@@ -246,7 +244,10 @@ def review(plan):
                 used.update(spec["weights"])
         if not errors and used != variants.keys():
             warnings.append("以下方案未参与对照 " + ", ".join(sorted(variants.keys() - used)))
-    return {"ok": not errors, "errors": errors, "warnings": warnings}
+    result = {"ok": not errors, "errors": errors, "warnings": warnings}
+    if not errors:
+        result["budget"] = budget
+    return result
 
 
 def generate(plan, factors, *, experiment_type=None):

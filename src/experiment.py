@@ -5,7 +5,6 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import analysis, design, effects, evaluator, lineage, research, search, workspace
-from .research import successor
 
 
 def materialize(plan, variant, folder):
@@ -31,7 +30,6 @@ def digest(plan):
 def _plan(packet, rows=None, *, pilot=False):
     request = packet["settings"]
     base = request["baseline"]
-    design.check_seeds(request)
     groups, changes, points, steps, costs = search.expand(packet, rows, pilot=pilot)
     plan = deepcopy(request)
     plan.pop("need", None)
@@ -88,11 +86,12 @@ def _selection(packet, plan, out):
     result = analysis.analyze(plan, rows)
     if not result["complete"]:
         raise ValueError("筛选证据不完整 " + " / ".join(result["errors"]))
-    formal, _ = _plan(packet, rows)
+    formal, spec = _plan(packet, rows)
     points = plan["execution"]["experiment"]["groups"]
-    return {"rows": rows, "points": points, "budget": search.budget(formal),
-            "kept": [k for k in points if k in formal["variants"]],
-            "pruned": [k for k in points if k not in formal["variants"]]}
+    selection = {"rows": rows, "points": points, "budget": search.budget(formal),
+                 "kept": [k for k in points if k in formal["variants"]],
+                 "pruned": [k for k in points if k not in formal["variants"]]}
+    return selection, formal, spec
 
 
 def screen(path, out, execute=False):
@@ -106,21 +105,20 @@ def screen(path, out, execute=False):
         return {"dry_run": True, "jobs": [j["id"] for j in jobs], "pilot_budget": search.budget(plan),
                 "points": plan["execution"]["experiment"]["groups"],
                 "budget": plan["execution"]["experiment"]["projected_budget"]}
-    result = _selection(packet, plan, out)
+    result, _, _ = _selection(packet, plan, out)
     workspace.write_json(out / "screen.json", result)
     return {k: result[k] for k in ("kept", "pruned", "budget")}
 
 
 def candidates(path, out, screen=None):
     packet = research.checked(path)
-    rows = None
-    if screen is not None:
+    if screen is None:
+        plan, spec = _plan(packet)
+    else:
         # Recheck executed attempts, sample identity and selection before spending the full budget.
-        result = _selection(packet, _pilot(packet, path), screen)
-        if result != research._read(screen / "screen.json"):
+        result, plan, spec = _selection(packet, _pilot(packet, path), screen)
+        if result != workspace.read_json(screen / "screen.json"):
             raise ValueError("筛选记录与实际评测不符")
-        rows = result["rows"]
-    plan, spec = _plan(packet, rows)
     out = out.resolve()
     if out.exists() or out.is_relative_to(path.parent.resolve()):
         raise ValueError("请为候选计划指定研究目录以外的新目录")
@@ -132,7 +130,7 @@ def candidates(path, out, screen=None):
             raise ValueError("研究基线发生变化")
         workspace.write_json(root / "research.json", packet)
         shutil.copyfile(path.parent / "review.json", root / "review.json")
-        if rows is not None:
+        if screen is not None:
             workspace.write_json(root / "screen.json", result)
         workspace.write_json(root / "plan.json", plan)
         workspace.write_json(root / "plan.tree.json", spec)
@@ -156,12 +154,8 @@ def verify(plan, plan_path):
         if not (root / "manifest.json").is_file() or source.name != "source":
             raise ValueError("计划引用了其他研究源码")
         root = source.parent
-    packet = research._read(root / "research.json")
-    receipt = research._read(root / "review.json")
-    if (receipt.get("verified") is not True or receipt.get("research_digest") != workspace.plan_digest(packet)
-            or research._digest(source) != packet["source_digest"]):
-        raise ValueError("候选计划的研究输入已变化")
-    rows = research._read(root / "screen.json")["rows"] if (root / "screen.json").exists() else None
+    packet, _ = research.read_handoff(root / "research.json")
+    rows = workspace.read_json(root / "screen.json")["rows"] if (root / "screen.json").exists() else None
     if rows is not None and workspace.plan_digest(rows) != execution["experiment"].get("screen_digest"):
         raise ValueError("候选生成后筛选结果发生变化")
     expected, _ = _plan(packet, rows)
@@ -171,12 +165,11 @@ def verify(plan, plan_path):
         raise ValueError("计划与核对过的研究交付不一致，请重新生成候选")
 
 
-def choose(plan, tree, summary):
+def choose(plan, summary):
     """All arms share a control. Rank only eligible improvements by declared priority."""
     study = plan["execution"]["experiment"]
     ev = plan["evaluation"]
     metrics = ev["primary"] + ev.get("checks", [])
-    current = tree["spec"]
     state = {"verified": True, "complete": True}
     candidates = [v for v in plan["variants"] if v != plan["baseline"]
                   and effects.assess(plan, state, summary, v, study["directions"])["effect"] == "better"]
@@ -193,9 +186,7 @@ def choose(plan, tree, summary):
         return tuple(loss(k) for k in metrics)
 
     winner = min(candidates, key=rank) if candidates else plan["baseline"]
-    origin = (current.get("parent") or {}).get("round", plan["round"])
-    return {"before": plan["baseline"], "after": winner, "eligible": candidates,
-            "priority": metrics, "origin_round": plan["round"] if candidates else origin}
+    return {"before": plan["baseline"], "after": winner, "eligible": candidates, "priority": metrics}
 
 
 def promote(plan, decision, root):

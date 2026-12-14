@@ -1,9 +1,13 @@
-
 'use strict';
 const $ = q => document.querySelector(q), $$ = q => [...document.querySelectorAll(q)];
 const {plan:p,state:s,summary:stats,journal,report,tree,experimentTypes}=JSON.parse($('#data').textContent);
 const jobs=s.jobs, n=jobs.length, allArms=Object.keys(p.variants);
-const names=[...new Set(jobs.map(j=>j.variant))], forArm=v=>jobs.filter(j=>j.variant===v);
+const byArm=new Map();
+for(const job of jobs){
+ if(!byArm.has(job.variant))byArm.set(job.variant,[]);
+ byArm.get(job.variant).push(job);
+}
+const names=[...byArm.keys()], forArm=v=>byArm.get(v)||[];
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;");
 const ic=name=>`<svg class="icon" aria-hidden="true"><use href="#i${name}"/></svg>`;
 const colors=['#3559f3','#10a487','#f29337','#8e65dc','#d76495','#448fab'];
@@ -22,6 +26,10 @@ const metricTitle=(k,delta=false,display=ev)=>{
 const sum=(a,f)=>a.reduce((t,x)=>t+f(x),0);
 const progress=a=>a.length?100*sum(a,j=>j.step)/sum(a,j=>j.total):0;
 const bar=(pct,c)=>`<div class="rail"><b style="width:${Math.min(100,Math.max(0,pct))}%;background:${c}"></b></div>`;
+function progressCell(rows,variant){
+ const pct=progress(rows);
+ return `<div class="cell">${bar(pct,color(variant))}<span class="num">${pct.toFixed(1)}%</span></div>`;
+}
 function stamp(d){
  const date=new Date(d);
  return d&&Number.isFinite(+date)?new Date(+date-date.getTimezoneOffset()*60000).toISOString().slice(0,19).replace('T',' '):'';
@@ -30,41 +38,45 @@ const hm=d=>stamp(d).slice(11,16);
 const humanHost=h=>h==='localhost'?'本机':h||'—';
 const active=j=>['training','initializing','validating'].includes(j.stage);
 const issue=j=>['unknown','failed','blocked'].includes(j.stage);
-const count=f=>jobs.filter(f).length;
+const running=jobs.filter(active),hasIssues=jobs.some(issue);
 const label={queued:'排队中',training:'训练中',validating:'短训中',initializing:'初始化',evaluating:'评测中',failed:'失败',completed:'已完成',unknown:'待核实',blocked:'已阻塞'};
 const tag=(k,msg)=>`<span class="tag ${Object.hasOwn(label,k)?k:'unknown'}">${esc(msg||label[k]||k)}</span>`;
 const jobTag=j=>tag(j.stage,j.waiting_for_resources?'等待资源':null);
 const section=(title,extra='')=>`<div class="panelTitle"><h2>${title}</h2>${extra}</div>`;
 const card=(title,icon,value,subtitle,c)=>`<article class="metric" style="--tint:${c}"><div class="metricLabel">${ic(icon)}${title}</div><div class="value">${value}</div><small>${subtitle}</small></article>`;
-const link=(i,title)=>`<button class="link" data-page="${i}">${title}${ic('ChevronRight')}</button>`;
 const table=(cols,body)=>`<div class="scroll"><table><thead><tr>${cols.map(k=>`<th>${k}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
 const facts=items=>`<div class="facts">${items.map(([k,v])=>`<div><small>${esc(k)}</small><b>${esc(v)}</b></div>`).join('')}</div>`;
 const noData=t=>`<div class="empty">${esc(t)}</div>`;
 const tasklabel=(v,name)=>`<span class="tasklabel"><i class="dot" style="--c:${color(v)}"></i>${esc(name||v)}</span>`;
 const waiting=s.waiting_for_resources;
-const complete=s.complete&&!s.validation_error&&!waiting;
-const stage=waiting?'queued':s.validation_error||count(issue)||(s.evaluated===n&&!complete)?'unknown':
-  complete?'completed':count(active)?'training':count(j=>j.stage==='queued')?'queued':'evaluating';
+const complete=s.complete&&stats.complete&&!s.validation_error&&!waiting;
+const stage=waiting?'queued':s.validation_error||hasIssues||(s.evaluated===n&&!complete)?'unknown':
+  complete?'completed':running.length?'training':jobs.some(j=>j.stage==='queued')?'queued':'evaluating';
 const tabs=[['LayoutDashboard','实验总览',overview],['ListChecks','任务明细',tasks],['ChartNoAxesCombined','评测对比',results]];
 const title=p.title||`${p.project} · ${p.round}`;
 document.title=`${title} — AutoAblation`;
 $('nav').innerHTML=tabs.map(([icon,text],i)=>`<button data-page="${i}">${ic(icon)}${text}</button>`).join('');
 $('.download > summary').innerHTML=ic('Download')+'导出'+ic('ChevronDown');
-$('.menu').innerHTML=[['Table2','任务进度 CSV'],['FileJson','实验快照 JSON'],['FileText','分析报告 MD']].map(([i,t],idx)=>`<button data-save="${idx}">${ic(i)}${t}</button>`).join('');
+const downloads=[
+ ['Table2','任务进度 CSV','jobs.csv',jobsCsv],
+ ['FileJson','实验快照 JSON','snapshot.json',()=>JSON.stringify(s,null,2)],
+ ['FileText','分析报告 MD','report.md',()=>report]
+];
+$('.menu').innerHTML=downloads.map(([icon,text],idx)=>`<button data-save="${idx}">${ic(icon)}${text}</button>`).join('');
 const round=p.round.match(/^round(\d+)$/i);
 const currentDecision=complete?s.decision:null;
 const currentBaseline=currentDecision?.after||p.baseline;
-const baselinePos=armPosition(currentDecision?.origin_round||tree.rounds.find(r=>r.round===p.round)?.parent?.round||p.round,currentBaseline);
+const baselinePos=armPosition(currentDecision?.origin_round||tree.rounds.at(-1).parent?.round||p.round,currentBaseline);
 $('#heading').innerHTML=`<div><div class="headrow"><h1>${esc(title)}</h1>${tag(stage,waiting?'等待资源':stage==='training'?'运行中':null)}</div>
 <div class="caption"><span class="kicker">${esc(round?'ROUND '+round[1]:p.round)}</span>${baselineCaption()}<i></i><span>${names.length} 组方案 × ${p.train_seeds.length} 个种子</span><i></i><span>${num(p.training.iterations)} 步</span></div></div>
 <div class="stamp">数据快照 · 本地时间<strong>${stamp(s.generated_at)}</strong></div>`;
 function metricsRow(){
- const pct=progress(jobs), gpu=new Set(jobs.filter(active).flatMap(j=>j.gpus.map(g=>j.host+':'+g)));
- const eta=s.eta, hosts=[...new Set(jobs.filter(active).map(j=>j.host))];
+ const pct=progress(jobs), gpu=new Set(running.flatMap(j=>j.gpus.map(g=>j.host+':'+g)));
+ const eta=s.eta, hosts=[...new Set(running.map(j=>j.host))];
  const taskInfo=`<span>训练完成 ${s.trained}/${n}</span><span>评测齐全 ${s.evaluated}/${n}</span>`;
  return `<div class="metrics">
  ${card('总训练进度','CircleGauge',pct.toFixed(1)+'<span> %</span>',bar(pct,colors[0]),colors[0])}
- ${card('在训任务','Activity',count(active)+` <span>/ ${n}</span>`,taskInfo,colors[1])}
+ ${card('在训任务','Activity',running.length+` <span>/ ${n}</span>`,taskInfo,colors[1])}
  ${p.resources?.gpus_per_run?card('训练分配 GPU','Cpu',gpu.size+' <span>张</span>',hosts.map(h=>`<span>${esc(humanHost(h))} · ${[...gpu].filter(k=>k.startsWith(h+':')).length} 张</span>`).join('')||'无在训任务',colors[3]):card('实验方案','Layers',names.length+' <span>组</span>',`每组 ${p.train_seeds.length} 个训练种子`,colors[3])}
  ${card('下次唤醒','CalendarClock',complete?'已结束':hm(s.next_check)||'<span>未确认</span>',complete?'本轮评测已核验':s.next_check?'<span id="timer"></span>':eta?'建议 '+hm(eta.suggested_check)+' 复查':'未安排检查',colors[2])}
  </div>`;
@@ -78,18 +90,17 @@ function jobTable(rows){
  if(!rows.length)return noData('未找到符合条件的任务');
  return table(['任务','状态','服务器','GPU','训练进度','训练步数','尝试','评测产物',''],rows.map(j=>`<tr class="open" tabindex="0" data-job="${esc(j.id)}">
  <td>${tasklabel(j.variant,j.id)}</td><td>${jobTag(j)}</td><td>${esc(humanHost(j.host))}</td><td>${esc(j.gpus.join(', ')||'—')}</td>
- <td><div class="cell">${bar(progress([j]),color(j.variant))}<span class="num">${progress([j]).toFixed(1)}%</span></div></td>
+ <td>${progressCell([j],j.variant)}</td>
  <td>${num(j.step)} / ${num(j.total)}</td><td>${esc(j.attempt||'—')}</td><td>${j.outputs.length} / ${p.evaluation.required_outputs?.length||0}</td>
  <td>${ic('ChevronRight')}</td></tr>`).join(''));
 }
-const objectiveKeys=[...new Set(['primary','checks','descriptive'].flatMap(k=>p.evaluation[k]||[]))];
 const candidates=allArms.filter(v=>v!==p.baseline);
 let chosen=candidates.includes(currentBaseline)?currentBaseline:candidates[0];
 function goalCard(){
- const selector=candidates.length&&stats.complete?`<select id="goalArm" aria-label="选择对比方案">${candidates.map(v=>`<option value="${esc(v)}" ${chosen===v?'selected':''}>对比 ${esc(v)}</option>`).join('')}</select>`:'';
+ const selector=candidates.length&&complete?`<select id="goalArm" aria-label="选择对比方案">${candidates.map(v=>`<option value="${esc(v)}" ${chosen===v?'selected':''}>对比 ${esc(v)}</option>`).join('')}</select>`:'';
  return `<section class="panel goals" aria-labelledby="goalTitle">
   <div class="goalHead"><h2 id="goalTitle">${ic('Target')}研究目标</h2><p>${esc(p.objective)}</p>
-   <div class="inline">${selector}${link(2,'评测对比')}</div>
+   <div class="inline">${selector}<button class="link" data-page="2">评测对比${ic('ChevronRight')}</button></div>
   </div><div id="goalMetrics">${goalMetrics()}</div></section>`;
 }
 function policy(k){
@@ -102,13 +113,13 @@ function policy(k){
 }
 function goalMetrics(){
  const base=p.baseline;
- const rows=objectiveKeys.map(k=>{
+ const rows=stats.metrics.map(k=>{
    const group=ev.primary.includes(k)?'主指标':ev.checks?.includes(k)?'约束指标':'仅记录';
    const direction={min:'降低',max:'提高',one:'接近 1'}[tree.spec?.directions?.[k]];
    const show=v=>fmt(aggregate(v,k)?.mean);
    return `<div class="goalItem" data-key="${esc(k)}"><span>${esc(metricTitle(k))}</span>
     <strong>${group}${direction?' · '+direction:''}</strong>${policy(k)}<small>${esc(base)}　<b>${show(base)}</b></small>
-    ${stats.complete&&chosen?`<small class="newValue">${esc(chosen)}　<b>${show(chosen)}</b></small>`:''}</div>`;
+    ${complete&&chosen?`<small class="newValue">${esc(chosen)}　<b>${show(chosen)}</b></small>`:''}</div>`;
  }).join('');
  return `<div class="goalGrid">${rows}</div>`;
 }
@@ -122,17 +133,19 @@ function overview(){
  <div id="chart" class="plot"></div><div class="plotfoot"><span>各方案已启动种子的均值 · 线性插值</span><span>训练步数</span></div>`:noData('等待可用的训练曲线')}</section>`;
 }
 
-
-// Use only the shared measured range of the contributing seeds. No extrapolation.
+// Both the seed average and hover values use interpolation within the measured range.
+function interpolate(points,x){
+ const i=points.findIndex(([step])=>step>=x), [right,b]=points[i];
+ if(right===x)return b;
+ const [left,a]=points[i-1];
+ return a+(b-a)*(x-left)/(right-left);
+}
 function curveFor(v,key){
- const series=forArm(v).map(j=>j.curve?.filter(t=>Number.isFinite(t[key]))).filter(a=>a?.length);
+ const series=forArm(v).map(j=>(j.curve||[]).filter(t=>Number.isFinite(t[key])).map(t=>[t.step,t[key]])).filter(a=>a.length);
  if(!series.length)return [];
- const left=Math.max(...series.map(a=>a[0].step)),right=Math.min(...series.map(a=>a.at(-1).step));
- const xs=[...new Set(series.flatMap(a=>a.map(t=>t.step)))].sort((a,b)=>a-b).filter(x=>x>=left&&x<=right);
- return xs.map(x=>[x,avg(series.map(a=>{
-  let i=a.findIndex(t=>t.step>=x),u=a[i],l=a[i-1];
-  return u.step===x?u[key]:l[key]+(x-l.step)/(u.step-l.step)*(u[key]-l[key]);
- }))]);
+ const left=Math.max(...series.map(a=>a[0][0])),right=Math.min(...series.map(a=>a.at(-1)[0]));
+ const xs=[...new Set(series.flatMap(a=>a.map(([x])=>x)))].filter(x=>x>=left&&x<=right).sort((a,b)=>a-b);
+ return xs.map(x=>[x,avg(series.map(a=>interpolate(a,x)))]);
 }
 function plot(){
  const box=$('#chart');
@@ -175,8 +188,7 @@ function plot(){
   let points='',rows='';
   for(const [v,a] of series){
    if(t<a[0][0]||t>a.at(-1)[0])continue;
-   const i=a.findIndex(z=>z[0]>=t), [r,h]=a[i], [l,b]=a[i-1]||a[i];
-   const z=r===t?h:b+(h-b)*(t-l)/(r-l);
+   const z=interpolate(a,t);
    rows+=`<br><i class="dot" style="color:${color(v)}"></i>${esc(v)}　${fmt(z)}`;
    points+=`<circle cx="${xx}" cy="${y(z)}" r="4" fill="${color(v)}" stroke="white" stroke-width="1.5"/>`;
   }
@@ -200,8 +212,7 @@ function modal(j){
  <p class="muted">以上为采集时的记录</p>`;
  $('#details').showModal();
 }
-const resultKeys=stats.metrics;
-const aggregate=(v,k)=>stats.complete?stats.groups[v]?.[k]:null;
+const aggregate=(v,k)=>complete?stats.groups[v]?.[k]:null;
 function cell(stat){
  return stat?fmt(stat.mean)+(stat.sd==null?'':' ± '+fmt(stat.sd)):'—';
 }
@@ -217,22 +228,24 @@ function ranks(){
  }).join(''):noData('等待核验全部评测结果');
 }
 function results(){
- const headers=resultKeys.map(k=>esc(metricTitle(k)));
- const summaryTable=table(['方案',...headers],allArms.map(v=>`<tr class="${v===p.baseline?'historical':''}"><td><b>${esc(v)}</b>${v===p.baseline?' · 基线':''}</td>${resultKeys.map(k=>`<td>${cell(aggregate(v,k))}</td>`).join('')}</tr>`).join(''));
- const pairs=(stats.complete?stats.contrasts:[]).map(row=>`<tr><td>${esc(row.label)}</td>${resultKeys.map(k=>`<td>${cell(row.metrics[k])}</td>`).join('')}</tr>`);
- return `<section class="panel">${section('评测对比',`<select id="comparison" aria-label="比较指标">${resultKeys.map((k,i)=>`<option value="${esc(k)}">${headers[i]}</option>`).join('')}</select>`)}
- <p class="tagline">每组 ${p.train_seeds.length} 个训练种子 · 均值${p.train_seeds.length>1?' ± 样本标准差':''}</p>
+ const headers=stats.metrics.map(k=>esc(metricTitle(k)));
+ const summaryTable=table(['方案',...headers],allArms.map(v=>`<tr class="${v===p.baseline?'historical':''}"><td><b>${esc(v)}</b>${v===p.baseline?' · 基线':''}</td>${stats.metrics.map(k=>`<td>${cell(aggregate(v,k))}</td>`).join('')}</tr>`).join(''));
+ const pairs=(complete?stats.contrasts:[]).map(row=>`<tr><td>${esc(row.label)}</td>${stats.metrics.map(k=>`<td>${cell(row.metrics[k])}</td>`).join('')}</tr>`);
+ return `<section class="panel">${section('评测对比',`<select id="comparison" aria-label="比较指标">${stats.metrics.map((k,i)=>`<option value="${esc(k)}">${headers[i]}</option>`).join('')}</select>`)}
+ <p class="muted">每组 ${p.train_seeds.length} 个训练种子 · 均值${p.train_seeds.length>1?' ± 样本标准差':''}</p>
  <div class="ranks" id="ranks"></div></section>
  <section class="panel">${section('各方案指标')}${summaryTable}</section>
- ${pairs.length?`<section class="panel">${section('同种子配对差')}${table(['比较',...resultKeys.map(k=>esc(metricTitle(k,true)))],pairs.join(''))}</section>`:''}`;
+ ${pairs.length?`<section class="panel">${section('同种子配对差')}${table(['比较',...stats.metrics.map(k=>esc(metricTitle(k,true)))],pairs.join(''))}</section>`:''}`;
 }
-function download(idx){
+function jobsCsv(){
  const cols=['id','variant','seed','stage','step','total','host','gpus','attempt','error','experiment_type'];
  const quote=x=>'"'+String(x??'').replace(/^[=+\-@\t\r]/,"'$&").replaceAll('"','""')+'"';
- const csv=[cols,...jobs.map(j=>cols.map(k=>j[k]))].map(row=>row.map(quote).join(',')).join('\r\n');
- const [ext,body]=[['jobs.csv','\uFEFF'+csv],['snapshot.json',JSON.stringify(s,null,2)],['report.md',report]][idx];
+ return '\uFEFF'+[cols,...jobs.map(j=>cols.map(k=>j[k]))].map(row=>row.map(quote).join(',')).join('\r\n');
+}
+function download(idx){
+ const [,,ext,body]=downloads[idx];
  const a=document.createElement('a');
- a.href=URL.createObjectURL(new Blob([body],{type:'application/octet-stream'}));
+ a.href=URL.createObjectURL(new Blob([body()],{type:'application/octet-stream'}));
  a.download=`${p.project}-${p.round}-${ext}`;
  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
  $('.download').open=false;
@@ -279,4 +292,4 @@ document.addEventListener('change',e=>{
 document.addEventListener('input',e=>{if(e.target.id==='search')filterJobs()});
 window.addEventListener('resize',plot);
 page(0);
-if(s.next_check)setInterval(tick,1000);
+if(!complete&&s.next_check)setInterval(tick,1000);

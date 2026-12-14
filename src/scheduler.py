@@ -68,8 +68,7 @@ def _validate(plan):
     if set(hosts) - _LOCAL and cfg.get("ssh") is not True:
         raise ValueError("Remote dispatch requires execution.ssh=true and a shared run directory")
     for key, val, low in [("gpus_per_run", resources.get("gpus_per_run", 0), 0),
-                          ("max_parallel", cfg.get("max_parallel", 1), 1),
-                          ("max_retries", cfg.get("max_retries", 0), 0)]:
+                          ("max_parallel", cfg.get("max_parallel", 1), 1)]:
         if type(val) is not int or val < low:
             raise ValueError(f"Invalid {key}")
     names = plan["evaluation"].get("required_outputs", [])
@@ -247,11 +246,12 @@ def _dispatch(plan, root, jobs, pending, smoke):
                         pending.append(job)
 
 
-def run_plan(plan: dict, run_dir: Path, *, execute=False, _internal=False) -> list:
+def run_plan(plan: dict, run_dir: Path, *, execute=False, plan_path=None, _internal=False) -> list:
     """Dry run by default. Re-entering an existing run schedules only queued work."""
-    if not _internal and "experiment" in plan.get("execution", {}):
-        source = Path(plan["execution"]["source"])
-        experiment.verify(plan, source.parent / "plan.json")
+    if plan_path is not None:
+        experiment.verify(plan, plan_path)
+    elif not _internal and "experiment" in plan.get("execution", {}):
+        experiment.verify(plan, Path(plan["execution"]["source"]).parent / "plan.json")
     search.budget(plan)
     jobs = _jobs(plan)
     if not execute:
@@ -267,7 +267,7 @@ def run_plan(plan: dict, run_dir: Path, *, execute=False, _internal=False) -> li
             raise ValueError("基线快照与拆分时不一致")
         previous = root / "jobs.json"
         if previous.exists():
-            saved = json.loads(previous.read_text(encoding="utf-8"))
+            saved = workspace.read_json(previous)
             keys = ("id", "variant", "seed", "total")
             if [[j[k] for k in keys] for j in saved] != [[j[k] for k in keys] for j in jobs]:
                 raise ValueError("jobs.json does not match this plan")

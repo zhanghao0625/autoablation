@@ -28,6 +28,27 @@ class TestWorkflow(unittest.TestCase):
     def snap(self,jobs):
         return monitor.summarize(self.plan,{"jobs":jobs,"generated_at":STAMP})
 
+    def test_measure_rejects_invalid_budgets_before_preparing_jobs(self):
+        path = self.root.parent / "request.json"
+        for iterations in (None, "120", 0, -1, 1.5, True):
+            with self.subTest(iterations=iterations):
+                workspace.write_json(path, {**self.plan, "training": {"iterations": iterations}})
+                self.assertEqual(self.call("measure", path, "--out", self.root), 2)
+        for resources in (None, {"max_runs": 1}, {"gpus_per_run": -1}):
+            with self.subTest(resources=resources):
+                workspace.write_json(path, {**self.plan, "resources": resources})
+                self.assertEqual(self.call("measure", path, "--out", self.root), 2)
+        self.assertFalse(self.root.exists())
+
+    def test_duplicate_config_keys_cannot_silently_override_input(self):
+        path = self.root.parent / "plan.json"
+        path.write_text('{"training":{"iterations":100,"iterations":1}}')
+        with self.assertRaisesRegex(ValueError, "JSON 键重复"):
+            workspace.read_json(path)
+        factors = '{"sine":[true],"sine":[false,true]}'
+        self.assertEqual(self.call("design", FIXTURE, "--factors", factors, "--out", self.root), 2)
+        self.assertFalse(self.root.exists())
+
     def test_eta(self):
         js=self.jobs[:3]
         for ix,j in enumerate(js[:2]):

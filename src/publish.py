@@ -6,7 +6,6 @@ from pathlib import Path
 
 from . import analysis, confirmation, evaluator, experiment, lineage, monitor, scheduler, workspace
 from .design import EXPERIMENT_TYPES, experiment_types
-from .workspace import write_text as save
 
 UI = workspace.CHECKOUT / "dashboard"
 
@@ -24,7 +23,7 @@ def render(payload):
 def metric_csv(plan, state):
     buf = io.StringIO()
     out = csv.writer(buf)
-    types = state.get("experiment_types", plan.get("experiment_types", {}))
+    types = state["experiment_types"]
     out.writerow(["project","round","variant","seed","checkpoint","metric","value","unit","origin",
                   "experiment_type"])
     ev = plan["evaluation"]
@@ -46,10 +45,10 @@ def _decision(plan, context, summary, directory, executed):
         return experiment.promote(plan, decision, directory)
     record = directory / "baseline.json"
     if record.is_file():
-        return confirmation.verify_previous(directory, plan, evaluator._json(record))
+        return confirmation.verify_previous(directory, plan, evaluator.read_record(record), summary=summary)
     jobs = directory / "confirmation" / "jobs.json"
     if jobs.is_file():
-        if monitor.waiting_for_resources(evaluator._json(jobs)):
+        if monitor.waiting_for_resources(evaluator.read_record(jobs)):
             raise scheduler.ResourcesPending("独立复评等待 GPU 资源")
         # Re-read the failed attempt to keep the original error on every refresh.
         confirmation.decide(plan, context, summary, directory)
@@ -58,6 +57,16 @@ def _decision(plan, context, summary, directory, executed):
 
 def publish(plan, raw, directory, next_check=None, *, tree=None, note=None, executed=False):
     directory = Path(directory)
+    local = raw is None
+    if local:
+        raw = monitor.local_state(directory)
+        if all(job["stage"] == "completed" for job in raw["jobs"]):
+            try:
+                raw.update(rows=evaluator.collect(plan, directory), verified=True)
+            except (ValueError, OSError) as exc:
+                raw.update(verified=False, validation_error=str(exc))
+    elif executed or (directory / "manifest.json").exists():
+        raise ValueError("外部重放请写入独立目录，保护实际运行记录")
     state = monitor.summarize(plan, raw, next_check)
     types = experiment_types(plan, (tree or {}).get("spec"))
     state["experiment_types"] = types
@@ -77,7 +86,7 @@ def publish(plan, raw, directory, next_check=None, *, tree=None, note=None, exec
         summary["errors"].insert(0,state["validation_error"])
     state.pop("decision", None)
     study = plan.get("execution", {}).get("experiment")
-    if study and summary["complete"] and (executed or (directory / "manifest.json").is_file()):
+    if local and study and summary["complete"]:
         try:
             decision = _decision(plan, tree, summary, directory, executed)
             state["decision"] = summary["decision"] = decision
@@ -111,7 +120,7 @@ def publish(plan, raw, directory, next_check=None, *, tree=None, note=None, exec
     workspace.write_json(directory/"status.json",state)
     workspace.write_json(directory/"analysis.json",summary)
     workspace.write_json(directory/"tree.json",tree)
-    save(directory/"metrics.csv",metric_csv(plan,state))
-    save(directory/"report.md",report)
-    save(directory/"index.html",html)
+    workspace.write_text(directory/"metrics.csv",metric_csv(plan,state))
+    workspace.write_text(directory/"report.md",report)
+    workspace.write_text(directory/"index.html",html)
     return state

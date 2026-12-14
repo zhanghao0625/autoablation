@@ -25,7 +25,7 @@ def _paired(plan, root, winner, execute):
 
 
 def decide(plan, tree, summary, root, *, execute=False):
-    selected = experiment.choose(plan, tree, summary)
+    selected = experiment.choose(plan, summary)
     base, winner = selected["before"], selected["after"]
     if winner == base:
         reason = "没有达到改善条件的候选"
@@ -37,7 +37,7 @@ def decide(plan, tree, summary, root, *, execute=False):
         outcome = _paired(plan, root, winner, execute)
         selected["confirmation"] = outcome
         if outcome["effect"] == "better":
-            selected["reason"] = f"基线 {base} → {winner}，独立复评通过"
+            selected.update(origin_round=plan["round"], reason=f"基线 {base} → {winner}，独立复评通过")
             return selected
         reason = f"{winner} 独立复评未通过，{outcome['evidence']}"
     selected.update(after=base, origin_round=(tree["spec"].get("parent") or {}).get(
@@ -73,12 +73,13 @@ def _verify_tree(plan, tree, summary):
         raise ValueError("上轮实验树与计划或原始评测不一致")
 
 
-def verify_previous(root, plan, record, *, tree=None):
-    """Replay both stages from job receipts before inheriting a baseline."""
+def verify_previous(root, plan, record, *, tree=None, summary=None):
+    """Recheck receipts, reusing the current local evaluation only within a snapshot."""
     if tree is None:
-        tree = evaluator._json(root / "tree.json")
-    summary = analysis.analyze(plan, evaluator.collect(plan, root))
-    saved = evaluator._json(root / "analysis.json")
+        tree = evaluator.read_record(root / "tree.json")
+    if summary is None:
+        summary = analysis.analyze(plan, evaluator.collect(plan, root))
+    saved = evaluator.read_record(root / "analysis.json")
     if (not isinstance(record, dict) or not isinstance(record.get("parameters"), dict)
             or not isinstance(saved, dict) or not summary["complete"] or saved.get("complete") is not True
             or workspace.plan_digest(summary["groups"]) != workspace.plan_digest(saved.get("groups"))):

@@ -169,6 +169,22 @@ class SearchTest(unittest.TestCase):
         self.assertTrue(self.run_cli(self.design, run)["complete"])
         self.assertEqual(research.successor(run, "test")[0]["variant"], "depth_01")
 
+    def test_refresh_checks_each_stage_once_and_rejects_changed_receipts(self):
+        self.module["values"] = [2]
+        experiment.candidates(self.handoff(), self.design)
+        run = self.root / "run"
+        with patch.object(experiment, "verify", wraps=experiment.verify) as verify:
+            self.run_cli(self.design, run)
+            self.assertEqual([call.args[1] for call in verify.call_args_list], [self.design / "plan.json"])
+        with patch.object(evaluator, "collect", wraps=evaluator.collect) as collect:
+            self.assertTrue(self.run_cli(self.design, run, snapshot=True)["complete"])
+            self.assertEqual([call.args[1] for call in collect.call_args_list], [run, run / "confirmation"])
+        receipt = run / "jobs/base-s0/attempt-001/result.json"
+        workspace.write_json(receipt, {**workspace.read_json(receipt), "input_digest": "changed"})
+        state = self.run_cli(self.design, run, 2, snapshot=True)
+        self.assertFalse(state["complete"])
+        self.assertNotIn("decision", state)
+
     def test_screen_then_retrain_survivor(self):
         self.module["search"] = {"iterations": 10, "keep": 1}
         self.request["resources"].update(max_runs=16, max_iterations=700)
@@ -185,17 +201,17 @@ class SearchTest(unittest.TestCase):
         self.assertFalse((self.pilot / "baseline.json").exists())
         experiment.candidates(file, self.design, self.pilot)
         path = self.design / "plan.json"
-        plan = research._read(path)
+        plan = workspace.read_json(path)
         self.assertEqual(search.budget(plan), {"runs": 16, "iterations": 700})
         self.assertEqual(plan["training"]["iterations"], 100)
         self.assertEqual(list(plan["variants"]), ["base", "depth_04"])
         plan["execution"]["source"] = str(self.design / "source")
         run = self.root / "full"
         self.run_cli(self.design, run)
-        decision = research._read(run / "baseline.json")
+        decision = workspace.read_json(run / "baseline.json")
         self.assertEqual(decision["parameters"], {"depth": 3})
         self.assertEqual(decision["decision"]["confirmation"]["seeds"], [2])
-        arm = research._read(run / "tree.json")["rounds"][-1]["arms"][-1]
+        arm = workspace.read_json(run / "tree.json")["rounds"][-1]["arms"][-1]
         self.assertEqual(arm["parameter_group"], {"module": "depth", "value": 3})
         rows = evaluator.collect(plan, run)
         self.assertEqual([x["score"] for x in rows], [0, 1, 3, 4])
@@ -244,7 +260,7 @@ class SearchTest(unittest.TestCase):
         self.module["values"] = [1, 2]
         experiment.candidates(self.handoff(), self.design)
         path = self.design / "plan.json"
-        plan = research._read(path)
+        plan = workspace.read_json(path)
         self.assertEqual(len(plan["hypotheses"]), 1)
         folder = self.root / "trial"
         shutil.copytree(self.source, folder)

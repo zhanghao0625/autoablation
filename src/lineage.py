@@ -6,7 +6,7 @@ from math import isfinite
 from pathlib import Path
 
 from . import monitor, research, workspace
-from .design import EXPERIMENT_TYPES, experiment_types
+from .design import EXPERIMENT_TYPES, _text, experiment_types
 from .effects import assess
 
 
@@ -15,12 +15,8 @@ def _check(condition, message):
         raise ValueError("实验树 · " + message)
 
 
-def _text(value):
-    return isinstance(value, str) and value.strip()
-
-
 def _read(path):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = workspace.read_json(path)
     _check(isinstance(data, dict), f"{path.name} 应为 JSON 对象")
     return data
 

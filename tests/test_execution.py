@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from src import scheduler, workspace
+from src import monitor, scheduler, workspace
 
 WORKER = """
 import json, sys, os, time
@@ -129,6 +129,9 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(jobs[1]["stage"], "completed")
         d = self.root / "jobs/new-s1"
         self.assertIn("OOM", (d / "attempt-001/result.json").read_text())
+        retries = monitor.local_state(self.root)["jobs"][1]["retries"]
+        self.assertEqual(len(retries), 1)
+        self.assertIn("OOM", retries[0]["error"])
         self.assertEqual(json.loads((d / "metrics.json").read_text()), {"score": 2})
         self.assertEqual(jobs, self.run_jobs())
 

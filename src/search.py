@@ -2,7 +2,7 @@
 from copy import deepcopy
 from math import isfinite
 
-from . import effects, research
+from . import design, effects, research
 
 
 def _cost(plan, count, steps, spent=None):
@@ -19,20 +19,23 @@ def _cost(plan, count, steps, spent=None):
 
 
 def _check(plan, cost):
+    resources = plan.get("resources", {})
     for key, value in cost.items():
         name = "max_" + key
-        resources = plan.get("resources", {})
         if name in resources and (type(resources[name]) is not int or resources[name] < value):
             raise ValueError(f"需要 {value} {key}，超过 resources.{name} 预算")
     return cost
 
 
-def budget(plan):
-    """Worst-case round budget, with a single confirmation pair and any pilot."""
-    count = sum(v["source"] == "train" for v in plan["variants"].values())
+def _round_cost(plan, count):
     runs = count * len(plan["train_seeds"]) + 2 * len(plan.get("confirmation_seeds", []))
     spent = plan.get("execution", {}).get("experiment", {}).get("spent")
     return _check(plan, _cost(plan, runs, plan["training"]["iterations"], spent))
+
+
+def budget(plan):
+    """Worst-case round budget, with a single confirmation pair and any pilot."""
+    return _round_cost(plan, sum(v["source"] == "train" for v in plan["variants"].values()))
 
 
 def _values(packet, group, change):
@@ -66,20 +69,11 @@ def _point(change, value):
 
 def _screen_grid(plan, sweeps, ordinary):
     """Reserve full runs first. Spend spare pilot slots fairly across modules."""
-    if not isinstance(plan.get("train_seeds"), list):
-        raise ValueError("需要训练种子")
     seeds = len(plan["train_seeds"])
-    confirmation = plan.get("confirmation_seeds", [])
-    if (not seeds or not isinstance(confirmation, list)
-            or any(type(s) is not int or s < 0 or s in plan["train_seeds"] for s in confirmation)
-            or len(confirmation) != len(set(confirmation))):
-        raise ValueError("请检查正式训练及独立复评的种子")
     count = ordinary + 1 + sum(x["keep"] for x in sweeps.values())
-    final = _cost(plan, count * seeds + 2 * len(plan.get("confirmation_seeds", [])),
-                  plan["training"]["iterations"])
-    _check(plan, final)
+    final = _round_cost(plan, count)
     steps = next(iter(sweeps.values()))["iterations"]
-    limits = plan["resources"]
+    limits = plan.get("resources", {})
     # One pilot control shared by every group. Each extra arm must fit all seeds.
     slots = sum(len(x["values"]) for x in sweeps.values())
     unit = _cost(plan, seeds, steps)
@@ -114,8 +108,8 @@ def _screen_grid(plan, sweeps, ordinary):
     return steps, {"pilot": cost, "round": total}
 
 
-def _rank(plan, rows, metric):
-    """Use the final paired checks. Resolve ties on the module's declared metric."""
+def _ranking(plan, rows):
+    """Index pilot data once, then rank each sweep by its declared metric."""
     groups = {}
     for row in rows:
         arm = groups.setdefault(row["variant"], {})
@@ -124,11 +118,12 @@ def _rank(plan, rows, metric):
     summary = {"groups": groups, "complete": True}
     state = {"complete": True, "verified": True}
 
-    def rank(name):
+    priority = {"better": 0, "neutral": 1, "mixed": 2, "worse": 2}
+
+    def rank(name, metric):
         result = effects.assess(plan, state, summary, name, plan["directions"], target=metric)
         if result["effect"] == "pending":
             raise ValueError("筛选指标不完整")
-        priority = {"better": 0, "neutral": 1, "mixed": 2, "worse": 2}
         return priority[result["effect"]], -result["paired_stats"][metric]["gain"], name
 
     return rank
@@ -137,6 +132,7 @@ def _rank(plan, rows, metric):
 def expand(packet, rows=None, *, pilot=False):
     """Generate only approved, one-factor variants, with stable IDs across rungs."""
     plan = packet["settings"]
+    design.check_training(plan)
     groups, changes, points, sweeps, grids = {}, {}, {}, {}, {}
     for name, group in packet["modules"].items():
         if group.get("reject_reason"):
@@ -154,8 +150,7 @@ def expand(packet, rows=None, *, pilot=False):
             cfg = group["search"]
             if (not isinstance(cfg, dict) or set(cfg) != {"keep", "iterations"}
                     or any(type(x) is not int or x < 1 for x in cfg.values())
-                    or cfg["keep"] >= len(values) or type(plan["training"]["iterations"]) is not int
-                    or cfg["iterations"] >= plan["training"]["iterations"]):
+                    or cfg["keep"] >= len(values) or cfg["iterations"] >= plan["training"]["iterations"]):
                 raise ValueError("search 需设定更短的 iterations 和小于非基线取值数的 keep")
             sweeps[name] = dict(cfg, values=values, target=target)
     steps, costs = None, {}
@@ -169,6 +164,7 @@ def expand(packet, rows=None, *, pilot=False):
         steps, costs = _screen_grid(plan, sweeps, ordinary)
     elif pilot or rows is not None:
         raise ValueError("未声明 search，不能进行提前筛选")
+    rank = _ranking(plan, rows) if rows is not None else None
     history = packet.get("context", {}).get("history", [])
     reserved = set(packet["modules"]) | {plan["baseline"]}
     reserved.update(arm["id"] for item in history for arm in item["arms"])
@@ -188,9 +184,9 @@ def expand(packet, rows=None, *, pilot=False):
             reserved.add(arm)
             if not sweep or value in sweep["points"]:
                 candidates[arm] = value
-        if sweep and not pilot:
-            rank = _rank(plan, rows, group["metric"])
-            candidates = {k: candidates[k] for k in sorted(candidates, key=rank)[:sweep["keep"]]}
+        if sweep and rank:
+            kept = sorted(candidates, key=lambda arm: rank(arm, group["metric"]))[:sweep["keep"]]
+            candidates = {k: candidates[k] for k in kept}
         for arm, value in candidates.items():
             key = f"{group['changes'][0]}@{arm}"
             if key in packet["changes"]:

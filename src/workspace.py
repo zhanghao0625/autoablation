@@ -25,6 +25,21 @@ def write_text(path, content):
             Path(f.name).unlink(missing_ok=True)
 
 
+def parse_json(text, source):
+    """Reject duplicate keys before interpreting plans or hashing evidence."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError(f"JSON 键重复 {source}")
+        return obj
+
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def read_json(path):
+    return parse_json(Path(path).read_text(encoding="utf-8"), path)
+
+
 def write_json(path, value):
     write_text(path, json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
 
@@ -67,7 +82,7 @@ def fingerprint(tree):
 
 
 def verify(root):
-    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    manifest = read_json(root / "manifest.json")
     if fingerprint(root / "source") != manifest["files"]:
         raise ValueError("Snapshot content changed. Restore or start a new run.")
     return manifest
@@ -115,7 +130,7 @@ def prepare(plan, root):
         raise ValueError("模块实验输出目录不能放在冻结源码内")
     digest = plan_digest(plan)
     if (root / "plan.json").exists():
-        if json.loads((root / "plan.json").read_text(encoding="utf-8")) != plan:
+        if read_json(root / "plan.json") != plan:
             raise ValueError("Existing plan.json differs")
     if (root / "manifest.json").exists():
         previous = verify(root)
@@ -147,6 +162,7 @@ def new_attempt(root, job_id, number, *, smoke=False):
     shutil.copytree(root / "source", path / "code")
     (path / "out").mkdir()
     return path
+
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 GOALS = CHECKOUT / "workspaces"

@@ -1,9 +1,6 @@
 // Only the current round has training jobs in this snapshot.
 const effectLabels={better:'改善',worse:'退化',mixed:'有取舍',neutral:'待判断',pending:'待评测'};
 const roundTitle=id=>/^round\d+$/i.test(id)?'第 '+Number(id.slice(5))+' 轮':id;
-function tasks(){
- return `<section class="panel" aria-label="实验树">${experimentTree()}</section>`;
-}
 let treeSize;
 function watchTree(){
  drawTree();
@@ -38,7 +35,7 @@ function baselineHistory(r,i){
  const value=names(r,now);
  const target=r.parent?`<button class="from-arm" data-parent="${i}" title="查看基线方案">${value}</button>`:`<b>${value}</b>`;
  const change=changed?`<span class="former-baseline">${names(prev,before)}</span><span class="baseline-next">→${target}</span>`:target;
- return `<span class="round-baseline${changed?' switched':''}"><b>基线</b> ${change}</span>`;
+ return `<span class="round-baseline"><b>基线</b> ${change}</span>`;
 }
 function armChange(a){
  const level=a.parameter_group;
@@ -128,7 +125,7 @@ function roundContext(r){
 function roundConclusion(r){
  const current=r.round===p.round;
  const status=(r.progress_summary||'').split('　').filter(Boolean);
- if(current&&(waiting||s.validation_error)&&!count(issue))status.splice(-1,1,waiting?'等待资源':'核验异常');
+ if(current&&(waiting||s.validation_error)&&!hasIssues)status.splice(-1,1,waiting?'等待资源':'核验异常');
  // A verified round may have results before a researcher writes the summary.
  let finding='';
  if(current&&complete&&s.verified&&!r.progress_note){
@@ -165,7 +162,7 @@ function highlightHypothesis(button){
  });
  drawTree();
 }
-function experimentTree(){
+function tasks(){
  const parts=tree.rounds.map((r,i)=>{
   const now=r.round===p.round, refs=evidenceLinks(r);
   return `<section class="tree-round${now?' present':''}" data-round="${esc(r.round)}">
@@ -179,10 +176,10 @@ function experimentTree(){
     ${roundConclusion(r)}
   </section>`;
  });
- return `<div id="experimentTree">
+ return `<section class="panel" aria-label="实验树"><div id="experimentTree">
  <svg class="tree-lines" aria-hidden="true"></svg>
  <div class="task-root"><span class="root-icon">${ic('Target')}</span><b>任务目标</b><strong>${esc(tree.goal)}</strong></div>
- ${parts.join('')}</div>`;
+ ${parts.join('')}</div></section>`;
 }
 function parentCard(i){
  const parent=tree.rounds[i].parent;
@@ -259,14 +256,13 @@ function roundMatrix(r,i){
  const headers=['方案','实验类型','对照',...(keys.length?keys.map(esc):['改动']),current?'方案进度':'结果'];
  const rows=entries.map(a=>{
    const j=r.arms.findIndex(other=>other.id===a.id);
-   const type=typeLabel(r.arms[j]?.experiment_type)||'—';
+   const type=typeLabel(a.experiment_type)||'—';
    const target=j>=0?i+'-'+j:r.parent?.variant===a.id?parentCard(i).dataset.pos:null;
    const name=target?`<button class="link" data-pick-arm="${target}">${esc(a.id)}${ic('ChevronRight')}</button>`:esc(a.id);
    const baseline=a.id===a.baseline?'基线':esc(a.baseline||'—');
    const values=keys.length?keys.map(k=>Object.hasOwn(a.config||{},k)?param(a.config[k]):'—'):[armChange(a)||'—'];
-   const pct=current?progress(forArm(a.id)):0;
    const result=!current?esc(a.result||effectLabels[a.effect]||'—'):p.variants[a.id].source==='reuse'?'复用':
-     `<div class="cell">${bar(pct,color(a.id))}<span class="num">${pct.toFixed(1)}%</span></div>`;
+     progressCell(forArm(a.id),a.id);
    return `<tr><td>${name}</td><td>${type}</td><td>${baseline}</td>${values.map(v=>`<td>${esc(v)}</td>`).join('')}<td>${result}</td></tr>`;
  });
  return `<div class="round-matrix">${table(headers,rows.join(''))}</div>`;

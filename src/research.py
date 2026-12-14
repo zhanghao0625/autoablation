@@ -12,10 +12,6 @@ from pathlib import Path
 from . import analysis, design, evaluator, workspace
 
 
-def _read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def _digest(path):
     return workspace.plan_digest(workspace.fingerprint(path))
 
@@ -35,22 +31,18 @@ def measure(path, root, execute):
     """Run the control alone before deciding which metrics and targets to adopt."""
     from . import scheduler
 
-    request = _read(path)
+    request = workspace.read_json(path)
     workspace.check_inputs(path, request)
     plan = {k: request[k] for k in ("project", "baseline", "training", "train_seeds",
                                    "resources", "execution", "evaluation")}
     for key in ("data", "dataset", "example_only", "adapter"):
         if key in request:
             plan[key] = request[key]
-    design.check_seeds(request)
+    design.check_training(request)
     params = request.get("parameters", {})
     if not isinstance(params, dict) or "source" in params or "experiment" in plan["execution"]:
         raise ValueError("基线测量需要原始研究输入和独立的基线参数")
     plan["variants"] = {plan["baseline"]: {"source": "train", **params}}
-    seeds = plan["train_seeds"]
-    if (not isinstance(seeds, list) or not seeds
-            or len(seeds) > plan["resources"].get("max_runs", len(seeds))):
-        raise ValueError("请检查基线测量种子数及预算")
     cfg = plan["execution"]
     cfg["source"] = str((path.resolve().parent / cfg["source"]).resolve())
     jobs = scheduler.run_plan(plan, root, execute=execute)
@@ -96,7 +88,8 @@ def _blocks(old, new):
 
 
 def differences(base, research, params, updates):
-    before, after = workspace.fingerprint(base), workspace.fingerprint(research)
+    before = workspace.fingerprint(base)
+    after = before if research == base else workspace.fingerprint(research)
     changes = {}
     for path in sorted(before.keys() | after.keys()):
         if before.get(path) == after.get(path):
@@ -192,10 +185,10 @@ def _review_module(name, group, request):
 def successor(root, project):
     from . import confirmation
 
-    record = evaluator._json(root / "baseline.json")
-    plan = evaluator._json(root / "plan.json")
-    state = evaluator._json(root / "status.json")
-    history = evaluator._json(root / "tree.json")
+    record = evaluator.read_record(root / "baseline.json")
+    plan = evaluator.read_record(root / "plan.json")
+    state = evaluator.read_record(root / "status.json")
+    history = evaluator.read_record(root / "tree.json")
     if (plan["project"] != project
             or workspace.plan_digest(state.get("decision")) != workspace.plan_digest(record["decision"])
             or state.get("verified") is not True or state.get("complete") is not True
@@ -254,40 +247,36 @@ def _diff(base, modified, params, updates, changes):
 
 def _check_split(base, modified, params, updates, changes, groups):
     """Check each module in isolation and recompose all edits against the actual target."""
-    def check_python(path):
-        if path.suffix == ".py" and path.exists():
-            try:
-                compile(path.read_bytes(), str(path), "exec")
-            except SyntaxError as exc:
-                raise ValueError(f"{path.name} 模块拆分后语法错误，第 {exc.lineno} 行") from exc
-
-    with tempfile.TemporaryDirectory(dir=base.parent) as tmp:
-        root = Path(tmp)
-        for group in groups.values():
-            _, files = inputs(params, changes, group["changes"])
-            with tempfile.TemporaryDirectory(dir=root) as work:
-                folder = Path(work)
-                for name in files:
-                    if (base / name).is_file():
-                        (folder / name).parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(base / name, folder / name)
-                apply_files(folder, files)
-                for name in files:
-                    check_python(folder / name)
-        all_keys = [key for group in groups.values() for key in group["changes"]]
-        combined, files = inputs(params, changes, all_keys)
-        for name in files:
-            if (base / name).is_file():
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(base / name, root / name)
-        apply_files(root, files)
-        for name in files:
-            check_python(root / name)
-            actual, expected = root / name, modified / name
-            if actual.exists() != expected.exists() or actual.exists() and actual.read_bytes() != expected.read_bytes():
-                raise ValueError(f"重组后未还原研究版本 {name}")
-        if workspace.plan_digest(combined) != workspace.plan_digest({**params, **updates}):
+    def check(keys, *, full=False):
+        combined, files = inputs(params, changes, keys)
+        if full and workspace.plan_digest(combined) != workspace.plan_digest({**params, **updates}):
             raise ValueError("重组后未还原研究参数")
+        if not files:
+            return
+        with tempfile.TemporaryDirectory(dir=base.parent) as tmp:
+            root = Path(tmp)
+            for name in files:
+                if (base / name).is_file():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(base / name, root / name)
+            apply_files(root, files)
+            for name in files:
+                path = root / name
+                data = path.read_bytes() if path.exists() else None
+                if path.suffix == ".py" and data is not None:
+                    try:
+                        compile(data, str(path), "exec")
+                    except SyntaxError as exc:
+                        raise ValueError(f"{path.name} 模块拆分后语法错误，第 {exc.lineno} 行") from exc
+                if full:
+                    target = modified / name
+                    if data != (target.read_bytes() if target.exists() else None):
+                        raise ValueError(f"重组后未还原研究版本 {name}")
+
+    if len(groups) > 1:
+        for group in groups.values():
+            check(group["changes"])
+    check((key for group in groups.values() for key in group["changes"]), full=True)
 
 
 def _check_metrics(request, metrics):
@@ -314,7 +303,7 @@ def _prior_pilot(prior):
         return None
     path = Path(prior["execution"]["source"]).parent / "research.json"
     if path.is_file():
-        packet = evaluator._json(path)
+        packet = evaluator.read_record(path)
         if workspace.plan_digest(packet) == study["research_digest"]:
             pilot = packet["research"].get("measurement")
             if pilot and "source_digest" in pilot:
@@ -337,10 +326,10 @@ def _record(request, directory, frozen, base, params, previous):
         if not notes.strip():
             raise ValueError("论文复现说明为空")
         record.update(paper=research["paper"], reproduction_notes=notes)
-    prior = _read(previous / "plan.json") if previous else None
+    prior = workspace.read_json(previous / "plan.json") if previous else None
     measurement = None
     if research.get("measurement"):
-        pilot = evaluator._json(directory / research["measurement"])
+        pilot = evaluator.read_record(directory / research["measurement"])
         if not isinstance(pilot, dict) or pilot.get("project") != request["project"]:
             raise ValueError("基线测量与研究输入不一致")
         record["pilot_digest"] = workspace.plan_digest(pilot)
@@ -352,7 +341,7 @@ def _record(request, directory, frozen, base, params, previous):
     explicit = measurement is not None
     if prior and not explicit:
         measurement = {**protocol(prior), "baseline": base, "round": prior["round"],
-                       "metrics": _read(previous / "analysis.json")["groups"][base]}
+                       "metrics": workspace.read_json(previous / "analysis.json")["groups"][base]}
     if measurement is not None:
         expected = protocol(request)
         mismatch = [k for k in sorted(expected.keys() | {"data", "dataset"})
@@ -392,7 +381,7 @@ def _handoff_report(packet):
         lines += ["", "未复用历史测量，条件已变化 · " + "、".join(record["incomparable"])]
     if record["test_note"]:
         lines += ["", record["test_note"]]
-    lines += ["", "## 问题与实现", "", record["diagnosis"] or "未补录问题分析", "",
+    lines += ["", "## 问题与实现", "", record["diagnosis"], "",
               "直接修改" if record["method"] == "direct" else f"paper2code 复现　{record['paper']}",
               "", "## 模块核对", ""]
     for name, group in packet["modules"].items():
@@ -412,7 +401,7 @@ def _handoff_report(packet):
 
 def prepare(request_path, out=None, previous=None):
     """Preview differences or write a checked research handoff. Never generate training jobs."""
-    request = _read(request_path)
+    request = workspace.read_json(request_path)
     workspace.check_inputs(request_path, request)
     directory = request_path.resolve().parent
     research = request["research"]
@@ -472,9 +461,8 @@ def prepare(request_path, out=None, previous=None):
             group.setdefault("type", "ablation" if "ablation" in kinds else "sensitivity")
             if not isinstance(group["type"], str) or group["type"] not in design.EXPERIMENT_TYPES:
                 raise ValueError(f"{name} 模块类型无效")
-        _check_split(frozen, other, params, updates, changes, groups)
-        for name, group in groups.items():
             _review_module(name, group, request)
+        _check_split(frozen, other, params, updates, changes, groups)
         from . import lineage
 
         evidence = research.get("evidence_from", [])
@@ -488,10 +476,10 @@ def prepare(request_path, out=None, previous=None):
         settings = {k: v for k, v in request.items() if k not in ("modules", "research", "parameters")}
         settings["baseline"] = base
         settings["execution"]["source"] = "source"
+        source_digest = _digest(frozen)
         packet = dict(settings=settings, research=record, modules=groups, context=context,
-                      parameters=params, modified_parameters={**params, **updates},
-                      changes=changes, source_digest=_digest(frozen), modified=other.name,
-                      modified_digest=_digest(other))
+                      parameters=params, changes=changes, source_digest=source_digest, modified=other.name,
+                      modified_digest=source_digest if other == frozen else _digest(other))
         diff = _diff(frozen, other, params, updates, changes)
         workspace.write_text(root / "changes.diff", diff)
         workspace.write_json(root / "research.json", packet)
@@ -505,16 +493,25 @@ def prepare(request_path, out=None, previous=None):
         return receipt
 
 
+def read_handoff(path):
+    """Both the research and the design directories contain this frozen subset."""
+    packet = evaluator.read_record(path)
+    receipt = evaluator.read_record(path.parent / "review.json")
+    if (not isinstance(packet, dict) or not isinstance(receipt, dict)
+            or receipt.get("verified") is not True or receipt.get("research_digest") != workspace.plan_digest(packet)
+            or _digest(path.parent / "source") != packet["source_digest"]):
+        raise ValueError("研究输入已变化，请重新拆分和核对")
+    return packet, receipt
+
+
 def checked(path):
-    """The experiment may only consume the exact handoff that passed research checks."""
-    packet = _read(path)
+    """Check the full research handoff before creating candidates."""
+    packet, receipt = read_handoff(path)
     root = path.parent
-    receipt = _read(root / "review.json")
     diff = (root / "changes.diff").read_bytes().decode("utf-8")
-    if (receipt.get("verified") is not True or receipt["research_digest"] != workspace.plan_digest(packet)
-            or receipt["diff_digest"] != workspace.plan_digest(diff)
+    modified_digest = packet["source_digest"] if packet["modified"] == "source" else _digest(root / "modified")
+    if (receipt["diff_digest"] != workspace.plan_digest(diff)
             or packet["modified"] not in ("source", "modified")
-            or _digest(root / "source") != packet["source_digest"]
-            or _digest(root / packet["modified"]) != packet["modified_digest"]):
+            or modified_digest != packet["modified_digest"]):
         raise ValueError("研究交付物在核对后发生变化，请重新拆分和核对")
     return packet

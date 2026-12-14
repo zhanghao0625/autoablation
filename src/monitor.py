@@ -1,6 +1,5 @@
 """One-shot collection and ETA. Scheduling remains with the Codex conversation."""
 import csv
-import json
 import math
 import re
 import statistics
@@ -46,9 +45,7 @@ def timepoint(value):
 
 
 def local_state(root):
-    path = root / "jobs.json"
-    jobs = json.loads(path.read_text(encoding="utf-8"))
-    events = []
+    jobs = workspace.read_json(root / "jobs.json")
     for job in jobs:
         # Curves are optional. Only inspect the known output directory.
         jid = job["id"]
@@ -67,8 +64,9 @@ def local_state(root):
                     for k,v in row.items():
                         if k and k != "step":
                             try:
-                                if math.isfinite(float(v)):
-                                    point[k] = float(v)
+                                value = float(v)
+                                if math.isfinite(value):
+                                    point[k] = value
                             except (ValueError,TypeError):
                                 pass
                     if len(point)>1 and (not points or point["step"]>points[-1]["step"]):
@@ -79,18 +77,18 @@ def local_state(root):
             if job["stage"]=="training" and points:
                 job["step"] = points[-1]["step"]
         job["retries"] = []
+        if attempt < 2:
+            continue
         for result in sorted(folder.glob("attempt-*/result.json")):
-            record = json.loads(result.read_text(encoding="utf-8"))
-            if record.get("id") != jid:
+            previous = result.parent.name.removeprefix("attempt-")
+            if not previous.isdecimal() or int(previous) >= attempt:
+                continue
+            record = workspace.read_json(result)
+            if record.get("id") != jid or record.get("attempt") != int(previous):
                 raise ValueError(f"尝试记录不匹配 {jid}")
-            ok = record["stage"]=="completed"
-            if record["attempt"]<attempt:
-                job["retries"].append({"time":record["ended"],"error":record["error"],
-                                       "code":next((v for v in record["exit_codes"].values() if v),None)})
-            events.append(dict(time=record["ended"], kind="finish" if ok else "failure",
-                               message=jid+(" 训练与评测完成" if ok else " "+record["error"])))
-    return {"jobs":jobs,"generated_at":now(),"events":events,"history":[],
-            "smoke":{"passed":sum(bool(j.get("smoke_passed")) for j in jobs),"total":len(jobs)}}
+            job["retries"].append({"time": record["ended"], "error": record["error"],
+                                   "code": next((v for v in record["exit_codes"].values() if v), None)})
+    return {"jobs": jobs, "generated_at": now()}
 
 
 def estimate(jobs, defaults):

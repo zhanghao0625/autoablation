@@ -32,6 +32,8 @@ function fixture(complete){
      hypothesis_ids:i?['A']:[],...(i?{experiment_type:'sensitivity',
        parameter_group:{module:'scale',value:plan.variants[id].scale}}:{})});
  }
+ // The second control seed starts later and logs at different steps.
+ jobs[1].curve=[{step:15,loss:1},{step:45,loss:3},{step:100,loss:3}];
  const decision=complete?{before:baseline,after:'low',origin_round:plan.round,reason:'Passed limits',
     confirmation:{seeds:[3,4],candidate:'low',evidence:'Held-out gain'}}:null;
  const tree={goal:plan.objective,spec:{directions:{quality:'max',cost:'min'}},rounds:[
@@ -83,7 +85,8 @@ async function verify(browser,dir,complete){
    assert.equal(await el('.newValue b').first().innerText(),'52');
  }else assert.equal(await el('#goalArm').count(),0);
  assert.deepEqual(await el('#metric option').allTextContents(),['loss','aux']);
- await el('#chart').hover({position:{x:140,y:100}});
+ assert.deepEqual(await page.evaluate(()=>curveFor('control','loss').slice(0,2)),[[15,1],[30,2]]);
+ await el('#chart').hover({position:{x:300,y:100}});
  assert(await el('.tip').isVisible());
  await el('#metric').selectOption('aux');
  const lines=await el('.legend button').all();
@@ -181,7 +184,6 @@ async function verify(browser,dir,complete){
    // Validation errors take precedence over stale completion flags and decisions.
    payload.state.validation_error='复评失败 <exit 9>';
    payload.tree.rounds.at(-1).progress_summary='训练完成 6/6　评测齐全 6/6　结果已核验';
-   payload.summary.complete=false;
    await page.goto(render(dir,payload));
    assert.equal(await el('#heading .tag').innerText(),'待核实');
    assert.equal(await el('.current-baseline b').innerText(),'control');
@@ -194,7 +196,11 @@ async function verify(browser,dir,complete){
        assert.match(await current.locator('.round-conclusion').innerText(),/核验异常/);
        assert.doesNotMatch(await current.innerText(),/结果已核验|基线 control → low/);
      }
-     if(idx===2)assert.doesNotMatch(await el('#view').innerText(),/同种子配对差/);
+     if(idx===0)assert.equal(await el('#goalArm').count(),0);
+     if(idx===2){
+       assert.equal(await el('.rank').count(),0);
+       assert.doesNotMatch(await el('#view').innerText(),/同种子配对差/);
+     }
    }
  }
  payload.state.waiting_for_resources=true;

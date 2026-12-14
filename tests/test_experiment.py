@@ -1,7 +1,6 @@
 """End-to-end module selection using small, local, deterministic jobs."""
 import contextlib
 import io
-import json
 import shutil
 import sys
 import tempfile
@@ -291,7 +290,7 @@ class Experiments(unittest.TestCase):
         self.execute(2)
         self.assertNotIn("decision", cli.read(self.run / "status.json"))
         with self.assertRaises(ValueError):
-            experiment.successor(self.run, "test")
+            research.successor(self.run, "test")
 
     def test_no_improvement_keeps_existing_baseline(self):
         self.request["research"] = {"parameters": {"gain": 0}}
@@ -353,10 +352,10 @@ class Experiments(unittest.TestCase):
         self.assertEqual(choice["after"], "base")
         self.assertEqual(choice["confirmation"]["effect"], "worse")
         self.assertEqual(len(cli.read(self.run / "confirmation/jobs.json")), 4)
-        experiment.successor(self.run, "test")
+        research.successor(self.run, "test")
         (self.run / "confirmation/jobs/base-s5/metrics.json").write_text("{}")
         with self.assertRaises(ValueError):
-            experiment.successor(self.run, "test")
+            research.successor(self.run, "test")
 
     def test_inconsistent_candidate_or_worker_receipt_is_blocked(self):
         self.split(self.design)

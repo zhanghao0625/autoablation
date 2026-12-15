@@ -2,37 +2,18 @@
 
 用同一基线做消融实验与参数实验。Python 3.9+，macOS / Linux，运行时仅需标准库。
 
-**给 Codex 的提示词**
-
-> 按 [program.md](program.md) 研究「目标」。新目标建独立工作区。先测基线，与我确认指标与预算后再自动迭代。每轮用 HTML 汇报。
-
-## 工作流程
-
-![AutoAblation 最终工作流程，从研究目标、模块拆分和实验筛选，到独立复评、基线切换与下一轮研究](assets/workflow.png)
+> 先读取 [program.md](program.md)，再按流程自动研究「目标」。
 
 ## 工作区
-
-```mermaid
-flowchart LR
-  A["aa.py init"] --> B["workspaces/目标名/ · Git 忽略"]
-  B --> C["request.json · 目标与预算"]
-  B --> D["base/ → modified/ · 工作副本"]
-  B --> E["rounds/轮次/"]
-  E --> F["research/ · 差异与假设"]
-  F -->|可选| G["screen/ · 保留与淘汰"]
-  G --> H["design/ · 对照与计划"]
-  F --> H
-  H --> I["run/ · 状态与 tree.json"]
-  I --> K["目标工作区 index.html · 统一汇报"]
-  I --> J["baseline/ + baseline.json"]
-```
 
 ```bash
 W=$(python3 aa.py init study --goal "填写本次研究目标")
 R="$W/rounds/r01"
 ```
 
-每个目标使用独立名称。将可信的基线代码放进 `base/`，在 `modified/` 副本上修改。任务命令、私有接口和输出留在工作区。命令以当前用户权限执行，请勿将密钥写入源码或计划。
+工作区由 Git 忽略。
+将可信的基线代码放进 `base/`，在 `modified/` 副本上修改。
+命令以当前用户权限执行，请勿将密钥写入源码或计划。
 
 ## 填写 request.json
 
@@ -94,12 +75,11 @@ python3 aa.py history "$R/run/tree.json"
 
 | 场景 | 处理 |
 |---|---|
-| 基线测量 | `measure --execute` 更新目标看板。已有测量记录用 `python3 aa.py measure-report "$W/request.json" --out "$W/pilot"` 更新，可加 `--from-json` 指定测量文件 |
-| HTML 汇报 | 每个目标统一打开 `$W/index.html`。`run --execute` 与 `snapshot` 更新实验树，在同一页面切换「基线测量」和「任务明细」 |
-| 刷新报告 | `python3 aa.py snapshot "$D" --out "$R/run"`。`--note` 将研究结论写进实验树。`--next-check` 记录已核验的唤醒时间 |
+| 导入基线 | `python3 aa.py measure-report "$W/request.json" --out "$W/pilot"`。可用 `--from-json` 指定已有测量文件 |
+| HTML 看板 | 打开 `$W/index.html`。`python3 aa.py snapshot "$D" --out "$R/run"` 刷新。用 `--note` 写实验结论，`--next-check` 写已核验的唤醒时间 |
 | 等待 GPU | 退出码 `3` 表示队列已保存、调度器已退出。资源可用时在原目录重跑原 `--execute` 命令，只接续排队任务 |
 | 外部任务 | `snapshot --from-json` 导入独立目录。将原计划 `review` 输出中 `snapshot_identity` 的 `project`、`round`、`plan_digest` 写入快照顶层。冲突拒绝，缺字段仅作未核验展示 |
-| 下一轮 | 更新轮次、研究副本与改善需求。两次 `research` 均加 `--from-round "$W/rounds/r01/run"` 指向上一轮，输出改用新目录。核验通过后沿用入选方案的可比数据 |
+| 接续实验 | 两次 `research` 都用 `--from-round "$W/rounds/r01/run"` 指向上一轮，输出改用新目录。外部任务需核验基线来源并沿用上一轮实验树 |
 | 引用或重复实验 | `research.evidence_from` 引用历史 `round` 和 `variant`。重复实验须填写 `research.repeat_reason` |
 
 已有测量记录按种子重算统计，核验状态仍由原流程决定。基线目录若有 `details.html`，统一看板会提供补充材料入口。仓库外的独立运行仍在输出目录生成 HTML。

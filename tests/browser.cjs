@@ -82,6 +82,7 @@ async function verify(browser,dir,complete){
  assert.match(await el('.goalItem').first().innerText(),/最小改善 0.5 个百分点/);
  assert.match(await el('.goalItem').nth(1).innerText(),/允许退化 0/);
  if(complete){
+   assert.match(await el('.metrics').innerText(),/本轮评测\s+已核验/);
    await el('#goalArm').selectOption('high');
    assert.equal(await el('.newValue b').first().innerText(),'52');
  }else assert.equal(await el('#goalArm').count(),0);
@@ -194,6 +195,11 @@ async function verify(browser,dir,complete){
    if(idx===2)assert.equal(content,payload.report);
  }
  if(complete){
+   payload.state.next_check='2026-01-02T06:10:00Z';
+   await page.goto(render(dir,payload));
+   assert.match(await el('.metrics').innerText(),/下次唤醒/);
+   assert(await el('#timer').isVisible());
+   delete payload.state.next_check;
    // Validation errors take precedence over stale completion flags and decisions.
    payload.state.validation_error='复评失败 <exit 9>';
    payload.summary.errors=['缺少配对试次 <17>'];

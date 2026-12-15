@@ -69,11 +69,15 @@ function metricsRow(){
  const pct=progress(jobs), gpu=new Set(running.flatMap(j=>j.gpus.map(g=>j.host+':'+g)));
  const eta=s.eta, hosts=[...new Set(running.map(j=>j.host))];
  const taskInfo=`<span>训练完成 ${s.trained}/${n}</span><span>评测齐全 ${s.evaluated}/${n}</span>`;
+ const followUp=complete&&!s.next_check
+   ?card('本轮评测','CalendarClock','已核验','',colors[2])
+   :card('下次唤醒','CalendarClock',hm(s.next_check)||'<span>未确认</span>',
+     s.next_check?'<span id="timer"></span>':eta?'建议 '+hm(eta.suggested_check)+' 复查':'未安排检查',colors[2]);
  return `<div class="metrics">
  ${card('总训练进度','CircleGauge',pct.toFixed(1)+'<span> %</span>',bar(pct,colors[0]),colors[0])}
  ${card('在训任务','Activity',running.length+` <span>/ ${n}</span>`,taskInfo,colors[1])}
  ${p.resources?.gpus_per_run?card('训练分配 GPU','Cpu',gpu.size+' <span>张</span>',hosts.map(h=>`<span>${esc(humanHost(h))} · ${[...gpu].filter(k=>k.startsWith(h+':')).length} 张</span>`).join('')||'无在训任务',colors[3]):card('实验方案','Layers',names.length+' <span>组</span>',`每组 ${p.train_seeds.length} 个训练种子`,colors[3])}
- ${card('下次唤醒','CalendarClock',complete?'已结束':hm(s.next_check)||'<span>未确认</span>',complete?'本轮评测已核验':s.next_check?'<span id="timer"></span>':eta?'建议 '+hm(eta.suggested_check)+' 复查':'未安排检查',colors[2])}
+ ${followUp}
  </div>`;
 }
 function tick(){
@@ -303,4 +307,4 @@ function openLinkedPage(){
 }
 window.addEventListener('hashchange',openLinkedPage);
 openLinkedPage();
-if(!complete&&s.next_check)setInterval(tick,1000);
+if(s.next_check)setInterval(tick,1000);
